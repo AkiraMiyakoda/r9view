@@ -29,10 +29,10 @@ pub fn load_media(path: impl AsRef<Path>) -> Result<Media> {
 
 pub fn load_with_info(path: impl AsRef<Path>) -> Result<(Media, status::Info)> {
     let path = path.as_ref();
-    let (input, format) = formats::read_image(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let len = usize::try_from(input.len())?;
-    let media = formats::decode_input(input, format, formats::Svg::intrinsic)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let input = formats::read_image(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (format, len) = input.info()?;
+    let media =
+        formats::decode_input(input, formats::Svg::intrinsic).map_err(|e| format!("{}: {e}", path.display()))?;
     let info = status::Info::new(format, path, media.animation.is_some(), len);
     Ok((media, info))
 }
@@ -41,7 +41,7 @@ pub fn load_with_info(path: impl AsRef<Path>) -> Result<(Media, status::Info)> {
 pub fn decode_with_info(path: &Path, bytes: Vec<u8>) -> Result<(Media, status::Info)> {
     let len = bytes.len();
     let (media, format) =
-        formats::decode(bytes.into(), formats::Svg::intrinsic).map_err(|e| format!("{}: {e}", path.display()))?;
+        formats::decode(bytes, formats::Svg::intrinsic).map_err(|e| format!("{}: {e}", path.display()))?;
     let info = status::Info::new(format, path, media.animation.is_some(), len);
     Ok((media, info))
 }

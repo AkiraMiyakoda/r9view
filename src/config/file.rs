@@ -384,6 +384,7 @@ previous = -1
 [memory]
 max_frame_mib = 0
 jxl_decoder_mib = 0
+max_svg_mib = 0
 animation_cache_mib = 0
 image_cache_mib = 9223372036854775807
 "##

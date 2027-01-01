@@ -43,3 +43,4 @@ image_cache_mib = 512
 animation_cache_mib = 512
 max_frame_mib = 512
 jxl_decoder_mib = 1024
+max_svg_mib = 64

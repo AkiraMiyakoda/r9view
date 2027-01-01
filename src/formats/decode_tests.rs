@@ -302,10 +302,10 @@ fn still_files_use_the_open_handle_and_match_byte_snapshots() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let copy = dir.path().join("unknown.bin");
         std::fs::write(&copy, data)?;
-        let (input, format) = read_image(&copy)?;
-        assert!(matches!(input, Input::File { .. }), "{fixture}");
+        let input = read_image(&copy)?;
+        assert!(matches!(input, Encoded::Raster(Input::File { .. }, _)), "{fixture}");
         std::fs::remove_file(&copy)?;
-        let media = decode_input(input, format, Svg::intrinsic)?;
+        let media = decode_input(input, Svg::intrinsic)?;
         assert!(media.animation.is_none());
         assert_eq!(media.first, expected.first, "{fixture}");
     }

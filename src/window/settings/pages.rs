@@ -316,5 +316,6 @@ fn advanced(ui: &mut Ui, c: &mut Config) {
             max,
             " MiB",
         );
+        number(ui, tr!("settings-svg-input"), &mut m.max_svg_mib, 1, max, " MiB");
     });
 }

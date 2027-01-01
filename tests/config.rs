@@ -113,6 +113,7 @@ autoplay = false
 image_cache_mib = 0
 animation_cache_mib = 0
 max_frame_mib = 1
+max_svg_mib = 1
 "#;
     fs::write(&path, settings)?;
     let status = Command::new(env::current_exe()?)
@@ -188,6 +189,23 @@ fn check_settings() -> Result<()> {
     assert!(playback.deadline().is_none());
     playback.toggle_pause(now);
     assert!(playback.deadline().is_some());
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("document.bin");
+    let mut bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#.to_vec();
+    bytes.resize(config::MIB, b' ');
+    fs::write(&path, &bytes)?;
+    assert_eq!(r9view::load(&path)?.dimensions(), (1, 1));
+    assert!(r9view::decode_with_info(&path, bytes.clone()).is_ok());
+    bytes.push(b' ');
+    fs::write(&path, &bytes)?;
+    let file_error = r9view::load(&path).unwrap_err().to_string();
+    let snapshot_error = r9view::decode_with_info(&path, bytes).err().unwrap().to_string();
+    assert_eq!(file_error, snapshot_error);
+    assert!(
+        file_error.contains("SVG") && file_error.contains("1 MiB"),
+        "{file_error}"
+    );
+
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"/>"#;
     let error = r9view::decode_with_info(Path::new("large.svg"), svg.to_vec())
         .err()

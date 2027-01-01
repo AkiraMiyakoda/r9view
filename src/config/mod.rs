@@ -322,6 +322,7 @@ settings! {
         animation_cache_mib: usize, if fits_mib;
         max_frame_mib: usize, if |n| *n > 0 && fits_mib(n);
         jxl_decoder_mib: usize, if |n| *n > 0 && fits_mib(n);
+        max_svg_mib: usize, if |n| *n > 0 && fits_mib(n);
     }
 }
 

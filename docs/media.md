@@ -42,7 +42,13 @@ HEIC and HEIF use libheif with buffered read and seek callbacks on the same open
 
 PNG, BMP, TIFF and WebP use buffered reads and can seek to the required metadata and pixel data. ICO scans the directory one entry at a time and presents the chosen entry as a single-icon file. Reads stay within the selected PNG or bitmap payload, including any bitmap transparency mask. An entry extending beyond the file is an error.
 
-The viewer releases the file after decoding a still. This avoids a separate whole-file input buffer. A codec may still read the entire file, and the viewer needs the full decoded image for display. SVG still uses an encoded byte snapshot.
+The viewer releases the file after decoding a still. This avoids a separate whole-file input buffer. A codec may still read the entire file, and the viewer needs the full decoded image for display. SVG requires the complete XML document for parsing.
+
+### SVG input and memory
+
+After identifying the SVG root, reject regular files larger than `memory.max_svg_mib` (64 MiB by default) before reading the remainder. Reuse the probe buffer and reserve space for the known document size. For unknown lengths and files that grow during reading, stop at the first byte over the limit. The same limit applies to caller-supplied snapshots before XML parsing. File names do not affect this decision.
+
+Pass the contiguous source buffer directly to usvg and release it after parsing, before rasterization. Keep the parsed tree for subsequent renders. The source limit is independent of the RGBA frame budget and does not bound XML parsing, tree storage or decoded embedded image memory.
 
 ### Why the viewer uses zune-jpeg directly
 
