@@ -1,5 +1,10 @@
 # r9view
 
+[![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FAkiraMiyakoda%2Fr9view%2Fmain%2FCargo.toml&query=package.version&prefix=v&label=version&style=flat-square&color=blue)](Cargo.toml)
+[![License](https://img.shields.io/github/license/AkiraMiyakoda/r9view?style=flat-square&color=orange)](LICENSE.md)
+[![Build](https://img.shields.io/github/actions/workflow/status/AkiraMiyakoda/r9view/build.yml?branch=main&event=push&label=build&style=flat-square)](https://github.com/AkiraMiyakoda/r9view/actions/workflows/build.yml)
+[![Tests](https://img.shields.io/github/actions/workflow/status/AkiraMiyakoda/r9view/tests.yml?branch=main&event=push&label=tests&style=flat-square)](https://github.com/AkiraMiyakoda/r9view/actions/workflows/tests.yml)
+
 r9view is a Linux image viewer for Wayland and X11. Its design goal is **Simple & Fast**.
 
 Browse a folder and press **Ctrl+1** to inspect an image at 100% zoom. At this zoom level, r9view renders images pixel for pixel, regardless of your desktop scaling setting.
