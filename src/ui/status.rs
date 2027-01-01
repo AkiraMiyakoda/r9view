@@ -82,6 +82,16 @@ impl Info {
     }
 }
 
+pub fn loading((current, total): (usize, usize), path: &Path) -> String {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace(char::is_control, " ");
+    let label = fl!(LOADER, "status-loading");
+    format!("{current} / {total} | {label} | {name}")
+}
+
 pub const HEIGHT: u32 = 24;
 pub fn open_hint() -> String {
     let map = crate::config::keymap::get();
@@ -128,6 +138,15 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_shows_only_the_target_position_label_and_basename() {
+        let text = loading((27, 49), Path::new("folder/photo\n27.png"));
+        assert_eq!(
+            text,
+            format!("27 / 49 | {} | photo 27.png", fl!(LOADER, "status-loading"))
+        );
+    }
 
     #[test]
     fn file_position_precedes_metadata_when_known() {

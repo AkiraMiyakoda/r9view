@@ -183,13 +183,16 @@ impl App {
         let Some(source) = &self.current else { return };
         if let Some(view) = &mut self.view {
             let position = self.folder.as_ref().and_then(|folder| folder.position(&source.path));
-            // Keep the status position on the displayed image. Menu actions
-            // follow the same candidate as keyboard and wheel navigation.
-            let origin = match (&self.navigation_target, &self.pending) {
-                (Some((path, _)), _) => path,
-                (_, Some((pending, Load::Navigate { .. }))) => &pending.path,
-                _ => &source.path,
+            let candidate = match (&self.navigation_target, &self.pending) {
+                (Some((path, _)), _) => Some(path),
+                (_, Some((pending, Load::Navigate { .. }))) => Some(&pending.path),
+                _ => None,
             };
+            let origin = candidate.unwrap_or(&source.path);
+            let loading = candidate.and_then(|path| {
+                let position = self.folder.as_ref()?.position(path)?;
+                Some(r9view::status::loading(position, path))
+            });
             let available = |direction| {
                 self.folder
                     .as_ref()
@@ -197,6 +200,7 @@ impl App {
             };
             view.set_navigation(
                 position,
+                loading,
                 r9view::menu::Navigation {
                     previous: available(Direction::Previous),
                     next: available(Direction::Next),

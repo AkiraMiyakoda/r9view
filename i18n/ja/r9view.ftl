@@ -32,6 +32,7 @@ chooser-local = ローカルファイルを選択してください
 
 status-drop = 画像やフォルダーをドロップしてください
 status-open = { $shortcut } で画像を開くか、画像やフォルダーをドロップしてください
+status-loading = 読み込み中…
 status-animated = { $format }（アニメーション）
 status-extension = { $label } ⚠ 拡張子 .{ $extension }
 
