@@ -72,7 +72,7 @@ By default, r9view prefers Wayland when available and otherwise uses X11. You ca
 | Pan an oversized image | Left or middle drag |
 | Scroll horizontally | Shift+wheel |
 | Cycle the active filter | N |
-| Pause / resume animation | Space |
+| Pause, resume or replay a finished animation | Space |
 | Copy the image | Ctrl+C |
 | Show the file in its folder | Ctrl+Shift+O |
 | Save a rotated or flipped image | Ctrl+Shift+S |

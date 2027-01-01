@@ -10,7 +10,7 @@ Direct opens, navigation, prefetch and library file loads check the header befor
 
 1. Read up to 16 bytes. This covers the fixed raster signatures and the extended ISO base media box header. Reject unknown data immediately unless it could start an XML document or contains an initial `ftyp` box.
 2. For possible SVG, inspect at most the first 64 KiB. For `ftyp`, check the major and compatible brands within the declared box, skipping the minor version. Boxes larger than 64 KiB require a seekable input. Check their length against the file size and scan additional brands in blocks of at most 64 KiB. A non-image box can require scanning the entire box.
-3. Only after finding a supported signature, finish reading the file through the same open handle. Select the decoder from the complete byte snapshot. A supported signature alone does not guarantee a valid image. A corrupt file with a recognized signature can still be read in full before decoding fails.
+3. For GIF, PNG, WebP, AVIF and JPEG XL in regular files with a known positive size, pass the open file to the decoder. Other inputs use a complete byte snapshot after the probe succeeds. The library also accepts caller-supplied snapshots. A supported signature alone does not guarantee a valid image.
 
 | Detected format | Recognized suffixes | Selection and decoding |
 | --- | --- | --- |
@@ -34,6 +34,19 @@ Direct opens, navigation, prefetch and library file loads check the header befor
 - APNG normalizes samples, including 16-bit samples, to eight bits before composing patches. A standalone default image is skipped. Source blending replaces pixels and Over blends with the canvas. Disposal keeps the result, clears the affected patch to transparent or restores the preceding canvas. A zero delay denominator means 100.
 - Each requested RGBA8 canvas must have positive dimensions and fit the single-frame budget. For example, 16,384 × 8,192 pixels consume exactly 512 MiB. Delta frames count at full canvas size. Native decoder allocation checks and GPU texture limits apply separately.
 
+## File-backed playback
+
+The decoder reads from the same open file throughout playback. Buffered readers have independent positions, so each pass starts at offset zero without opening the path again. GIF and APNG consume the stream sequentially. WebP indexes its chunks and seeks to individual frames. AVIF requests byte ranges through libavif. JPEG XL receives chunks until the requested keyframe is available. A decoder can still read ahead, scan an index or retain data needed for later frames. The loop cache budget does not limit these allocations.
+
+| Event | Behavior while the animation needs the file |
+| --- | --- |
+| Pause | Keep the file open. An outstanding request may finish. Issue no further requests until playback advances. |
+| Rename, unlink or replace the path | Continue reading the original open file, including on later passes and manual replay. |
+| Modify the open file in place | Check its size and modification time around decoding. On a detected change, stop, retain the last displayed frame and report the error. Checks occur during decoding, so a paused viewer can show a previously prepared frame before detecting a change. Changes preserving both fields can go undetected. |
+| Complete the loop cache | Release the file and decoder. Subsequent passes use cached pixels and delays. |
+| Finish without a complete cache | Release the exhausted codec and retain the file for manual replay. |
+| Switch images or exit | Retire the worker and release the file. History retains no open file. |
+
 ## Playback clock
 
 The worker obtains the first frame and tries to obtain a second before reporting a playable animation. An empty stream fails. A single frame is a still. The first frame is available immediately and the second is the one ready frame held by the playback clock. The status bar reports animation when playback exists, including a paused animation.
@@ -45,6 +58,7 @@ The worker obtains the first frame and tries to obtain a second before reporting
 | Deadline reached before decoding completes | Keep the displayed frame. The worker's completion requests a redraw. |
 | Pause / resume | Preserve the unelapsed portion of the current interval, then schedule it from resume time. |
 | Last play completes | Leave the last frame displayed. |
+| Pause binding after normal completion (default Space) | Start at the first frame and reset the original play count, even if autoplay is off. A decoding failure does not enter this state. |
 | Later frame fails | Stop playback, retain the last uploaded frame and show an error. |
 | Reopen a cached animation | Begin again at its first frame with the configured autoplay policy. |
 
@@ -63,8 +77,10 @@ Two separate budgets govern reuse. Neither is a limit on total process memory. T
 3. A navigation request can activate a matching in-flight or parked decoder. Otherwise a new worker can restore a history snapshot. Compare device, inode, file length and change timestamp before reuse. A changed file is read again.
 4. On replacement, retain eligible snapshots without their workers. Keep history in the current directory only. Give priority to previously displayed neighbors, then speculative results in target order, then older history in recency order. Retire displaced workers.
 
-Still-image accounting uses RGBA byte length. A streaming animation counts the encoded data and initial ready frames, or a complete cached loop when available. SVG prefetch counts file length. SVG history additionally counts the retained raster, which can be reused at the same requested size.
+Still-image accounting uses RGBA byte length. File-backed animation history and prefetch count the first two canvases, or a complete decoded loop when available. For a memory-backed stream also count any retained encoded bytes. Returning to a partially cached animation reopens and verifies the file before reusing the initial frames. SVG prefetch counts file length. SVG history additionally counts the retained raster, which can be reused at the same requested size.
 
-**Animation cache.** For a repeating animation, accumulate shared decoded frames up to `animation_cache_mib`. When an entire loop fits, replay it from memory and release the live codec and compressed stream from the animation source. If any frame would exceed the budget, discard the partial loop and reopen the stream on subsequent passes. A zero budget disables loop caching without disabling playback.
+**Animation cache.** A single play or a zero `animation_cache_mib` budget skips loop caching. For repeating animations with a known frame count, first check whether `width × height × 4 × frame count` fits. Use the whole canvas even for small patches. At 1920 × 1080, 300 frames need about 2,373 MiB, so a 512 MiB budget skips caching from the start.
 
-**Implementation references** · [Detection](../src/formats/detect.rs) · [Format dispatch](../src/formats/mod.rs) · [APNG](../src/formats/apng.rs) · [AVIF](../src/formats/avif.rs) · [JPEG XL](../src/formats/jxl.rs) · [SVG](../src/formats/svg.rs) · [Playback](../src/media/animation.rs) · [Decoder](../src/media/decoder.rs) · [Prefetch](../src/app/prefetch.rs)
+APNG, WebP and AVIF supply a frame count. For GIF and JPEG XL without a complete initial index, start collecting frames without scanning ahead to count them. In both cases enforce the actual budget as each frame arrives. If any frame would exceed it, discard the partial cache and decode subsequent passes from the original input. A complete loop shares the decoded pixels with playback and history.
+
+**Implementation references** · [Detection](../src/formats/detect.rs) · [Format dispatch](../src/formats/mod.rs) · [APNG](../src/formats/apng.rs) · [AVIF](../src/formats/avif.rs) · [JPEG XL](../src/formats/jxl.rs) · [SVG](../src/formats/svg.rs) · [File input](../src/media/input.rs) · [Playback](../src/media/animation.rs) · [Decoder](../src/media/decoder.rs) · [Prefetch](../src/app/prefetch.rs)

@@ -19,48 +19,58 @@ use quick_xml::events::Event;
 use super::Format;
 use crate::Result;
 use crate::i18n::LOADER;
+use crate::media::input::Input;
 
 // The SVG root must occur within this prefix. Also bound storage for ftyp probing.
 const PREFIX_LIMIT: usize = 64 * 1024;
 // Includes the longest raster signature and the extended BMFF box header.
 const HEADER: usize = 16;
 
-/// Only buffer the full file after a supported signature is found. Decoder
-/// selection still uses the final snapshot, including any late AVIF brands.
-pub(crate) fn read_image(path: &Path) -> Result<Vec<u8>> {
-    read_supported(File::open(path)?)
-}
-
-fn read_supported(mut input: impl Read + Seek) -> Result<Vec<u8>> {
+/// Probe before choosing whether to retain the open file or take a byte snapshot.
+pub(crate) fn read_image(path: &Path) -> Result<(Input, Format)> {
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
     let mut bytes = Vec::with_capacity(HEADER);
-    input.by_ref().take(HEADER as u64).read_to_end(&mut bytes)?;
-    let supported = match header(&bytes) {
-        Some(Header::Image(_)) => true,
-        Some(Header::Xml) => {
-            input
-                .by_ref()
-                .take((PREFIX_LIMIT - HEADER) as u64)
-                .read_to_end(&mut bytes)?;
-            svg_root(&bytes)
-        }
-        Some(Header::FileType(range)) => probe_file_type(&mut input, &mut bytes, range)?,
-        None => false,
-    };
-    if !supported {
-        return Err(fl!(LOADER, "error-unsupported").into());
+    let format = probe(&mut file, &mut bytes)?;
+    if matches!(
+        format,
+        Format::Gif | Format::Png | Format::WebP | Format::Avif | Format::Jxl
+    ) && meta.is_file()
+        && meta.len() != 0
+    {
+        let input = Input::file(file, &meta)?;
+        input.check()?;
+        return Ok((input, format));
     }
 
-    input.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    file.read_to_end(&mut bytes)?;
+    let format = detect(&bytes).ok_or_else(|| fl!(LOADER, "error-unsupported"))?;
+    Ok((Input::Memory(bytes.into()), format))
+}
+
+fn probe(input: &mut (impl Read + Seek), bytes: &mut Vec<u8>) -> Result<Format> {
+    input.take(HEADER as u64).read_to_end(bytes)?;
+    let format = match header(bytes) {
+        Some(Header::Image(format)) => Some(format),
+        Some(Header::Xml) => {
+            input.take((PREFIX_LIMIT - HEADER) as u64).read_to_end(bytes)?;
+            svg_root(bytes).then_some(Format::Svg)
+        }
+        Some(Header::FileType(range)) => probe_file_type(input, bytes, range)?,
+        None => None,
+    };
+    format.ok_or_else(|| fl!(LOADER, "error-unsupported").into())
 }
 
 // Keep ordinary boxes in the snapshot. Scan additional compatible brands
 // in fixed-size blocks, even if the declared box length is enormous.
-fn probe_file_type(input: &mut (impl Read + Seek), bytes: &mut Vec<u8>, range: Range<usize>) -> std::io::Result<bool> {
+fn probe_file_type(
+    input: &mut (impl Read + Seek), bytes: &mut Vec<u8>, range: Range<usize>,
+) -> std::io::Result<Option<Format>> {
     // Reject a truncated large box before scanning what might be the entire file.
     if range.end > PREFIX_LIMIT {
         if input.seek(SeekFrom::End(0))? < range.end as u64 {
-            return Ok(false);
+            return Ok(None);
         }
 
         input.seek(SeekFrom::Start(HEADER as u64))?;
@@ -69,32 +79,39 @@ fn probe_file_type(input: &mut (impl Read + Seek), bytes: &mut Vec<u8>, range: R
     let end = range.end.min(PREFIX_LIMIT);
     input.take((end - HEADER) as u64).read_to_end(bytes)?;
     if bytes.len() < end {
-        return Ok(false);
+        return Ok(None);
     }
 
-    if brands(&bytes[range.start..]).is_some() {
-        return Ok(true);
-    }
+    let mut format = brands(&bytes[range.start..]);
 
     let mut remaining = range.end - end;
     let mut block = Vec::new();
-    while remaining > 0 {
+    while remaining > 0 && format != Some(Format::Avif) {
         let n = remaining.min(PREFIX_LIMIT);
         block.clear();
         input.take(n as u64).read_to_end(&mut block)?;
         if block.len() < n {
-            return Ok(false);
+            return Ok(None);
         }
 
-        if block.as_chunks::<4>().0.iter().any(is_image_brand) {
-            input.seek(SeekFrom::Start(end as u64))?;
-            return Ok(true);
+        let compatible = block.as_chunks::<4>().0;
+        if compatible.iter().any(|b| matches!(b, b"avif" | b"avis")) {
+            format = Some(Format::Avif);
+            break;
+        }
+
+        if format.is_none() && compatible.iter().any(is_image_brand) {
+            format = Some(Format::Heif);
         }
 
         remaining -= n;
     }
 
-    Ok(false)
+    if format.is_some() && end < range.end {
+        input.seek(SeekFrom::Start(end as u64))?;
+    }
+
+    Ok(format)
 }
 
 pub(super) fn detect(bytes: &[u8]) -> Option<Format> {
@@ -193,6 +210,14 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    fn read_supported(mut input: impl Read + Seek) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        let format = probe(&mut input, &mut bytes)?;
+        input.read_to_end(&mut bytes)?;
+        assert_eq!(detect(&bytes), Some(format));
+        Ok(bytes)
+    }
 
     #[test]
     fn rejects_unknown_files_without_reading_the_payload() {

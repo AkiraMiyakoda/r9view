@@ -245,6 +245,14 @@ impl App {
                 }
             }
             Command::Navigate(direction) => self.navigate(direction),
+            Command::Replay => {
+                if let Some(source) = &self.current
+                    && let Err(error) = source.decoder.request_replay()
+                {
+                    view.stop_playback();
+                    self.show_error(fl!(LOADER, "error-playback", reason = error.to_string()));
+                }
+            }
             Command::Open => self.open_dialog(),
             Command::Settings(page) => {
                 if let Some(settings) = &mut self.settings {
@@ -591,7 +599,7 @@ impl ApplicationHandler<Message> for App {
                 self.show_error(fl!(LOADER, "error-playback", reason = message));
                 if let Some(view) = &mut self.view {
                     // End playback without replacing the last uploaded frame.
-                    view.supply(None);
+                    view.stop_playback();
                 }
             }
             Decoded::Failed(message) => {

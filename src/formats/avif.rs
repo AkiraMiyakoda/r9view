@@ -3,6 +3,9 @@
 // This software is released under the MIT License.
 // https://opensource.org/licenses/MIT
 
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::ptr::NonNull;
 
 use image::imageops;
@@ -10,9 +13,51 @@ use libavif_sys::*;
 
 use super::*;
 use crate::animation::frame_delay;
+use crate::media::input::Reader;
 
-// The decoder borrows the compressed bytes for its entire lifetime.
-struct Decoder(NonNull<avifDecoder>, Bytes);
+// libavif requests ranges at arbitrary offsets. Keep the callback and its
+// scratch buffer stable until avifDecoderDestroy, including on parse errors.
+#[repr(C)]
+struct RangeReader {
+    io: avifIO,
+    reader: Reader,
+    buffer: Vec<u8>,
+}
+
+unsafe extern "C" fn read_range(
+    io: *mut avifIO, flags: u32, offset: u64, size: usize, out: *mut avifROData,
+) -> avifResult {
+    // SAFETY: io is the first field of the boxed RangeReader installed below.
+    // The decoder serializes callbacks and supplies a writable output record.
+    let source = unsafe { &mut *io.cast::<RangeReader>() };
+    if flags != 0 || offset > source.io.sizeHint {
+        return AVIF_RESULT_IO_ERROR;
+    }
+
+    let size = (size as u64).min(source.io.sizeHint - offset) as usize;
+    source.buffer.clear();
+    if source.buffer.try_reserve(size).is_err() {
+        return AVIF_RESULT_OUT_OF_MEMORY;
+    }
+
+    source.buffer.resize(size, 0);
+    if source.reader.seek(SeekFrom::Start(offset)).is_err() || source.reader.read_exact(&mut source.buffer).is_err() {
+        return AVIF_RESULT_IO_ERROR;
+    }
+
+    // SAFETY: persistent is false, so libavif only borrows this range until
+    // its next read or the destruction of the decoder.
+    unsafe {
+        out.write(avifROData {
+            data: source.buffer.as_ptr(),
+            size,
+        });
+    }
+
+    AVIF_RESULT_OK
+}
+
+struct Decoder(NonNull<avifDecoder>, Box<RangeReader>);
 
 impl Drop for Decoder {
     fn drop(&mut self) {
@@ -30,20 +75,32 @@ fn check(status: avifResult) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn decode(bytes: Bytes) -> Result<Media> {
-    let (plays, frames) = open(bytes.clone())?;
-    Media::stream(bytes, plays, frames, |data| Ok(open(data)?.1))
+pub(super) fn decode(input: Input) -> Result<Media> {
+    let (plays, frames) = open(input.clone())?;
+    Media::stream(input, plays, frames, |data| Ok(open(data)?.1))
 }
 
-fn open(bytes: Bytes) -> Result<(u32, Stream)> {
+fn open(input: Input) -> Result<(u32, Stream)> {
     // SAFETY: libavif owns its decoder and image. Decoder keeps the input
     // allocation alive and all calls are serialized on the worker.
     unsafe {
         let d = NonNull::new(avifDecoderCreate()).ok_or("AVIF decoder allocation")?;
-        let mut owner = Decoder(d, bytes);
+        let mut owner = Decoder(
+            d,
+            Box::new(RangeReader {
+                io: avifIO {
+                    read: Some(read_range),
+                    sizeHint: input.len(),
+                    ..avifIO::default()
+                },
+                reader: input.cursor(),
+                buffer: Vec::new(),
+            }),
+        );
         let ptr = d.as_ptr();
         (*ptr).codecChoice = AVIF_CODEC_CHOICE_DAV1D;
-        check(avifDecoderSetIOMemory(ptr, owner.1.as_ptr(), owner.1.len()))?;
+        // Without a destroy callback the caller owns the I/O object.
+        avifDecoderSetIO(ptr, std::ptr::from_mut(&mut *owner.1).cast());
         check(avifDecoderParse(ptr))?;
         if (*ptr).imageSequenceTrackPresent != 0 && (*ptr).imageCount == 1 {
             check(avifDecoderSetSource(ptr, AVIF_DECODER_SOURCE_TRACKS))?;

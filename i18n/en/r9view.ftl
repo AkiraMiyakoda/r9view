@@ -54,6 +54,7 @@ error-folder = Could not load folder: { $reason }
 error-read-directory = Could not read directory { $path }: { $reason }
 error-no-images = No supported images found in { $path }
 error-no-readable-images = No readable images found in { $path }: { $reason }
+error-animation-changed = The file changed during playback
 error-playback = Animation playback stopped: { $reason }
 error-drag = Could not start dragging: { $reason }
 # $hint names the display backend and environment variables to check.
@@ -113,7 +114,7 @@ settings-open = Open
 settings-copy = Copy
 settings-save-as = Save As
 settings-show-in-folder = Show in Folder
-settings-pause-resume = Pause / resume
+settings-pause-resume = Pause / resume / replay
 settings-cycle-filter = Cycle filter
 settings-quit = Quit
 settings-rotate-left = Rotate left

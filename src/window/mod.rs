@@ -61,6 +61,7 @@ pub(crate) enum Command {
     SaveAs,
     Drag,
     Navigate(Direction),
+    Replay,
     Exit,
     Redraw,
 }
@@ -520,14 +521,16 @@ impl View {
     }
 
     pub(crate) fn supply(&mut self, frame: Option<r9view::animation::TimedFrame>) {
-        match frame {
-            Some(frame) => {
-                if let Some(playback) = &mut self.playback {
-                    playback.supply(frame);
-                }
+        if let Some(playback) = &mut self.playback {
+            match frame {
+                Some(frame) => playback.supply(frame),
+                None => playback.finish(),
             }
-            None => self.playback = None,
         }
+    }
+
+    pub(crate) fn stop_playback(&mut self) {
+        self.playback = None;
     }
 
     pub(crate) fn control_flow(&self) -> ControlFlow {
@@ -709,7 +712,12 @@ impl View {
             Binding::Mode(mode) => return self.choose(Action::Mode(mode)),
             Binding::Pause => {
                 if let Some(playback) = &mut self.playback {
-                    playback.toggle_pause(Instant::now());
+                    let now = Instant::now();
+                    if playback.request_replay(now) {
+                        return Some(Command::Replay);
+                    }
+
+                    playback.toggle_pause(now);
                 }
             }
             Binding::Exit => return self.named_key(NamedKey::Escape, false),

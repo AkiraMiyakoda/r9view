@@ -13,21 +13,21 @@ use png::DisposeOp;
 
 use super::*;
 
-pub(super) fn decode(bytes: Bytes) -> Result<Media> {
-    let mut decoder = PngDecoder::new(Cursor::new(bytes.clone()))?;
+pub(super) fn decode(input: Input) -> Result<Media> {
+    let mut decoder = PngDecoder::new(input.reader())?;
     if !decoder.is_apng()? {
         return still(decoder);
     }
-    let (plays, stream) = open(bytes.clone(), orientation(&mut decoder)?)?;
-    Media::stream(bytes, plays, stream, |data| {
-        let orientation = orientation(&mut PngDecoder::new(Cursor::new(data.clone()))?)?;
+    let (plays, stream) = open(input.clone(), orientation(&mut decoder)?)?;
+    Media::stream(input, plays, stream, |data| {
+        let orientation = orientation(&mut PngDecoder::new(data.reader())?)?;
         Ok(open(data, orientation)?.1)
     })
 }
 
 // Normalize even 16-bit APNGs before composing each patch onto the canvas.
-fn open(bytes: Bytes, orientation: Orientation) -> Result<(u32, Stream)> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+fn open(input: Input, orientation: Orientation) -> Result<(u32, Stream)> {
+    let mut decoder = png::Decoder::new(input.reader());
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info()?;
     let info = reader.info();
@@ -100,7 +100,7 @@ mod tests {
         writer.set_blend_op(BlendOp::Over)?;
         writer.write_image_data(&[0; 8])?;
         writer.finish()?;
-        let (_, mut frames) = open(bytes.into(), Orientation::NoTransforms)?;
+        let (_, mut frames) = open(Input::Memory(bytes.into()), Orientation::NoTransforms)?;
         let r = [255, 0, 0, 255];
         let g = [0, 255, 0, 255];
         for pair in [[r, r], [g, r], [r, g], [r, [0; 4]]] {

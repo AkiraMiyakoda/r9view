@@ -111,6 +111,7 @@ show_scrollbars = false
 autoplay = false
 [memory]
 image_cache_mib = 0
+animation_cache_mib = 0
 max_frame_mib = 1
 "#;
     fs::write(&path, settings)?;
@@ -164,6 +165,17 @@ fn check_settings() -> Result<()> {
         None
     );
     assert_eq!(config::image_cache_limit(), 0);
+    let media = r9view::load_media("tests/fixtures/decode/cycle.gif")?;
+    let (mut clock, mut uncached) = media.animation.unwrap();
+    clock.toggle_pause(Instant::now());
+    for _ in 1..3 {
+        clock.advance(clock.deadline().unwrap()).unwrap();
+        clock.supply(uncached.read_next()?.unwrap());
+    }
+
+    let pixels = clock.advance(clock.deadline().unwrap()).unwrap();
+    assert_eq!(pixels, media.first);
+    assert!(!std::sync::Arc::ptr_eq(&pixels, &media.first));
     let size = (320, 240);
     assert_eq!(r9view::status::content(size, 1.), size);
     let mut scroll = r9view::scroll::Scroll::default();

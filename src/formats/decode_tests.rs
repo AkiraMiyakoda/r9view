@@ -199,7 +199,7 @@ fn avif_clean_aperture() {
     let mut invalid = bytes.to_vec();
     let width = invalid.windows(4).position(|tag| tag == b"clap").unwrap() + 4;
     invalid[width..width + 4].copy_from_slice(&50u32.to_be_bytes());
-    assert!(avif::decode(invalid.into()).is_err());
+    assert!(avif::decode(Input::Memory(invalid.into())).is_err());
 }
 
 #[test]
@@ -230,6 +230,30 @@ fn animated_jpeg_xl() {
         [40; 3],
         false,
     );
+}
+
+#[test]
+fn jpeg_xl_waits_for_late_keyframes() -> Result<()> {
+    let raw = include_bytes!("../../tests/fixtures/decode/cycle.jxl");
+    let mut bytes = b"\0\0\0\x0cJXL \r\n\x87\n\0\0\0\x14ftypjxl \0\0\0\0jxl ".to_vec();
+    let (start, end) = raw.split_at(145);
+    bytes.extend_from_slice(&((start.len() + 12) as u32).to_be_bytes());
+    bytes.extend_from_slice(b"jxlp\0\0\0\0");
+    bytes.extend_from_slice(start);
+    // Put the last keyframe beyond the first read and split its box header.
+    let boundary = 16384 - 3;
+    bytes.extend_from_slice(&((boundary - bytes.len()) as u32).to_be_bytes());
+    bytes.extend_from_slice(b"free");
+    bytes.resize(boundary, 0);
+    let media = jxl::decode(Input::Memory(bytes.clone().into()))?;
+    let (_, mut truncated) = media.animation.unwrap();
+    assert!(truncated.read_next().is_err());
+
+    bytes.extend_from_slice(&((end.len() + 12) as u32).to_be_bytes());
+    bytes.extend_from_slice(b"jxlp\x80\0\0\x01");
+    bytes.extend_from_slice(end);
+    check_cycle(&bytes, "JPEG XL", [40; 3], false);
+    Ok(())
 }
 
 #[test]

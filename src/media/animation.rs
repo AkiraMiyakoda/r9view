@@ -3,7 +3,6 @@
 // This software is released under the MIT License.
 // https://opensource.org/licenses/MIT
 
-use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -16,6 +15,7 @@ use image::ImageDecoder;
 use image::RgbaImage;
 use image::codecs::gif::GifDecoder;
 
+use super::input::Input;
 use crate::Result;
 
 pub struct Media {
@@ -25,7 +25,7 @@ pub struct Media {
 
 pub(crate) type Bytes = Arc<[u8]>;
 pub(crate) type Stream = Box<dyn Iterator<Item = Result<Frame>>>;
-type Open = fn(Bytes) -> Result<Stream>;
+type Open = fn(Input) -> Result<Stream>;
 
 fn cache_limit() -> usize {
     crate::config::get().memory.animation_cache_mib * crate::config::MIB
@@ -54,6 +54,16 @@ struct Cache {
 }
 
 impl Cache {
+    fn start(plays: u32, count: Option<usize>, frame_bytes: usize) -> Option<Self> {
+        // Division avoids overflow even for untrusted frame counts.
+        let budget = cache_limit();
+        if plays == 1 || budget == 0 || count.is_some_and(|n| n > budget / frame_bytes.max(1)) {
+            return None;
+        }
+
+        Some(Self::default())
+    }
+
     fn remember(cache: &mut Option<Self>, frame: &TimedFrame) {
         let Some(entry) = cache else { return };
         let size = frame.pixels.as_raw().len();
@@ -69,7 +79,8 @@ impl Cache {
 
 enum Source {
     Decode {
-        bytes: Bytes,
+        input: Input,
+        count: Option<usize>,
         open: Open,
         frames: Option<Stream>,
         cache: Option<Cache>,
@@ -82,6 +93,8 @@ enum Source {
 
 pub struct Animation {
     source: Source,
+    total_plays: u32,
+    finished: bool,
     plays: u32, // 0 = infinite, otherwise includes the current pass
 }
 
@@ -112,10 +125,11 @@ pub struct Playback {
     remaining: Duration,
     deadline: Option<Instant>,
     paused: bool,
+    finished: bool,
 }
 
-fn frames(bytes: Bytes) -> Result<Stream> {
-    let mut decoder = GifDecoder::new(Cursor::new(bytes))?;
+fn frames(input: Input) -> Result<Stream> {
+    let mut decoder = GifDecoder::new(input.reader())?;
     decoder.set_limits(image::Limits::default())?;
     Ok(Box::new(decoder.into_frames().map(|f| Ok(f?))))
 }
@@ -151,10 +165,17 @@ fn delay(frame: &Frame) -> Duration {
 
 impl Media {
     // The animation loop cache shares these frames through Arc.
-    pub(crate) fn prefetched_bytes(&self, encoded: usize) -> usize {
+    pub(crate) fn prefetched_bytes(&self) -> usize {
         let mut bytes = self.first.as_raw().len();
-        if let Some((playback, _)) = &self.animation {
-            bytes = bytes.saturating_add(encoded);
+        if let Some((playback, animation)) = &self.animation {
+            if let Source::Decode {
+                input: Input::Memory(encoded),
+                ..
+            } = &animation.source
+            {
+                bytes = bytes.saturating_add(encoded.len());
+            }
+
             if let Some(next) = &playback.next {
                 bytes = bytes.saturating_add(next.pixels.as_raw().len());
             }
@@ -170,33 +191,50 @@ impl Media {
     }
 
     pub fn gif(bytes: Bytes) -> Result<Self> {
-        let header = gif::DecodeOptions::new().read_info(bytes.as_ref())?;
+        Self::gif_input(Input::Memory(bytes))
+    }
+
+    pub(crate) fn gif_input(input: Input) -> Result<Self> {
+        let header = gif::DecodeOptions::new().read_info(input.reader())?;
         check_frame_size(header.width().into(), header.height().into())?;
         let plays = match header.repeat() {
             Repeat::Finite(0) => {
-                let first = frames(bytes.clone())?.next().transpose()?.ok_or("empty GIF")?;
+                let first = frames(input)?.next().transpose()?.ok_or("empty GIF")?;
                 return Ok(Self::still(first.into_buffer()));
             }
             Repeat::Finite(n) => u32::from(n) + 1,
             Repeat::Infinite => 0,
         };
-        Self::stream(bytes.clone(), plays, frames(bytes)?, frames)
+        Self::stream(input.clone(), plays, frames(input)?, frames)
     }
 
-    pub(crate) fn stream(bytes: Bytes, plays: u32, mut frames: Stream, open: Open) -> Result<Self> {
+    pub(crate) fn stream(input: Input, plays: u32, mut frames: Stream, open: Open) -> Result<Self> {
+        // Counted codec iterators expose an exact length. Never drain an
+        // unknown-length stream to find out how much memory a loop needs.
+        let (lower, upper) = frames.size_hint();
+        let count = upper.filter(|&n| n == lower);
         let first = TimedFrame::from(frames.next().transpose()?.ok_or("empty animation")?);
         let animation = frames.next().transpose()?.map(|second| {
             let second = TimedFrame::from(second);
-            let mut cache = (plays != 1).then(Cache::default);
+            let mut cache = Cache::start(plays, count, first.pixels.as_raw().len());
             Cache::remember(&mut cache, &first);
             Cache::remember(&mut cache, &second);
             let source = Source::Decode {
-                bytes,
+                input,
+                count,
                 open,
                 frames: Some(frames),
                 cache,
             };
-            (Playback::new(first.delay, second), Animation { source, plays })
+            (
+                Playback::new(first.delay, second),
+                Animation {
+                    source,
+                    plays,
+                    total_plays: plays,
+                    finished: false,
+                },
+            )
         });
         Ok(Self {
             first: first.pixels,
@@ -213,14 +251,21 @@ pub(super) struct Replay {
 }
 
 enum Restart {
-    Encoded(Bytes, Open),
+    // Do not pin descriptors in history. Revalidate the file on return.
+    Decode(Option<Bytes>, Open, Option<usize>),
     Complete(Arc<Cache>),
 }
 
 impl Replay {
     pub(super) fn new((playback, animation): &(Playback, Animation)) -> Self {
         let source = match &animation.source {
-            Source::Decode { bytes, open, .. } => Restart::Encoded(bytes.clone(), *open),
+            Source::Decode { input, open, count, .. } => {
+                let encoded = match input {
+                    Input::Memory(bytes) => Some(bytes.clone()),
+                    Input::File { .. } => None,
+                };
+                Restart::Decode(encoded, *open, *count)
+            }
             Source::Cached { cache, .. } => Restart::Complete(cache.clone()),
         };
         Self {
@@ -230,11 +275,17 @@ impl Replay {
         }
     }
 
-    pub(super) fn restart(self, first: &Arc<RgbaImage>) -> (Playback, Animation) {
+    pub(super) fn restart(
+        self, first: &Arc<RgbaImage>, reopen: impl FnOnce() -> Option<Input>,
+    ) -> Option<(Playback, Animation)> {
         let source = match self.source {
             Restart::Complete(cache) => Source::Cached { cache, index: 2 },
-            Restart::Encoded(bytes, open) => {
-                let mut cache = (self.plays != 1).then(Cache::default);
+            Restart::Decode(encoded, open, count) => {
+                let input = match encoded {
+                    Some(bytes) => Input::Memory(bytes),
+                    None => reopen()?,
+                };
+                let mut cache = Cache::start(self.plays, count, first.as_raw().len());
                 Cache::remember(
                     &mut cache,
                     &TimedFrame {
@@ -246,28 +297,31 @@ impl Replay {
                     Cache::remember(&mut cache, next);
                 }
                 Source::Decode {
-                    bytes,
+                    input,
+                    count,
                     open,
                     frames: None,
                     cache,
                 }
             }
         };
-        (
+        Some((
             self.playback,
             Animation {
                 source,
+                total_plays: self.plays,
+                finished: false,
                 plays: self.plays,
             },
-        )
+        ))
     }
 
     pub(super) fn bytes(&self, first: &RgbaImage) -> usize {
         match &self.source {
-            Restart::Encoded(bytes, _) => first
+            Restart::Decode(bytes, _, _) => first
                 .as_raw()
                 .len()
-                .saturating_add(bytes.len())
+                .saturating_add(bytes.as_ref().map_or(0, |v| v.len()))
                 .saturating_add(self.playback.next.as_ref().map_or(0, |f| f.pixels.as_raw().len())),
             Restart::Complete(cache) => cache.bytes,
         }
@@ -285,18 +339,66 @@ impl Animation {
         matches!(self.source, Source::Cached { .. })
     }
 
+    fn check_input(&self) -> Result<()> {
+        if let Source::Decode { input, .. } = &self.source {
+            input.check()?;
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn replay(&mut self) -> Result<TimedFrame> {
+        self.check_input()?;
+        if !self.finished {
+            return Err("playback has not finished".into());
+        }
+
+        self.finished = false;
+        self.plays = self.total_plays;
+        let first = self.first_frame()?;
+        self.check_input()?;
+        Ok(first)
+    }
+
+    fn first_frame(&mut self) -> Result<TimedFrame> {
+        Ok(match &mut self.source {
+            Source::Cached { cache, index } => {
+                *index = 1;
+                cache.frames[0].clone()
+            }
+            Source::Decode {
+                input, open, frames, ..
+            } => {
+                let stream = frames.insert(open(input.clone())?);
+                TimedFrame::from(stream.next().transpose()?.ok_or("missing animation frame")?)
+            }
+        })
+    }
+
     pub fn read_next(&mut self) -> Result<Option<TimedFrame>> {
+        if self.finished {
+            return Ok(None);
+        }
+
+        self.check_input()?;
+        let result = self.advance();
+        self.check_input()?;
+        result
+    }
+
+    fn advance(&mut self) -> Result<Option<TimedFrame>> {
         match &mut self.source {
             Source::Decode {
                 frames,
                 cache,
-                bytes,
+                input,
                 open,
+                ..
             } => {
                 // A restored image already has its first two frames. Reopen
                 // the codec only if playback actually advances beyond them.
                 if frames.is_none() {
-                    let mut stream = open(bytes.clone())?;
+                    let mut stream = open(input.clone())?;
                     for _ in 0..2 {
                         stream.next().transpose()?.ok_or("missing animation frame")?;
                     }
@@ -308,6 +410,10 @@ impl Animation {
                     Cache::remember(cache, &frame);
                     return Ok(Some(frame));
                 }
+
+                // Release codec buffers before opening the next pass.
+                *frames = None;
+                input.check()?;
             }
             Source::Cached { cache, index } => {
                 if let Some(frame) = cache.frames.get(*index) {
@@ -318,34 +424,21 @@ impl Animation {
         }
 
         if self.plays == 1 {
+            self.finished = true;
             return Ok(None);
         }
         self.plays = self.plays.saturating_sub(1);
-        match &mut self.source {
-            Source::Decode {
-                bytes,
-                open,
-                frames,
-                cache,
-            } => {
-                if let Some(cache) = cache.take() {
-                    let first = cache.frames[0].clone();
-                    // Drop both the codec and compressed file once the entire loop is available.
-                    self.source = Source::Cached {
-                        cache: Arc::new(cache),
-                        index: 1,
-                    };
-                    Ok(Some(first))
-                } else {
-                    let stream = frames.insert(open(bytes.clone())?);
-                    Ok(stream.next().transpose()?.map(TimedFrame::from))
-                }
-            }
-            Source::Cached { cache, index } => {
-                *index = 1;
-                Ok(Some(cache.frames[0].clone()))
-            }
+        if let Source::Decode { cache, .. } = &mut self.source
+            && let Some(cache) = cache.take()
+        {
+            // A completed loop no longer needs the codec or open file.
+            self.source = Source::Cached {
+                cache: Arc::new(cache),
+                index: 0,
+            };
         }
+
+        self.first_frame().map(Some)
     }
 }
 
@@ -356,6 +449,7 @@ impl Playback {
             remaining: first_delay,
             deadline: None,
             paused: !crate::config::get().view.autoplay,
+            finished: false,
         }
     }
 
@@ -369,9 +463,26 @@ impl Playback {
     }
 
     pub fn start(&mut self, now: Instant) {
-        if !self.paused && self.deadline.is_none() {
+        if !self.finished && !self.paused && self.deadline.is_none() {
             self.deadline = Some(now + self.remaining);
         }
+    }
+
+    pub fn finish(&mut self) {
+        self.finished = true;
+        self.deadline = None;
+    }
+
+    /// A completed animation needs its first frame from the worker.
+    pub fn request_replay(&mut self, now: Instant) -> bool {
+        if !self.finished {
+            return false;
+        }
+
+        self.finished = false;
+        self.paused = false;
+        self.deadline = Some(now);
+        true
     }
 
     pub fn toggle_pause(&mut self, now: Instant) {
@@ -528,12 +639,104 @@ mod tests {
             count.set(count.get() + 1);
             Ok(Frame::new(RgbaImage::new(1, 1)))
         });
-        let media = Media::stream(Arc::from([]), 1, Box::new(stream), |_| unreachable!()).unwrap();
+        let media = Media::stream(Input::Memory(Arc::from([])), 1, Box::new(stream), |_| unreachable!()).unwrap();
         assert_eq!(calls.get(), 2);
         let (_, mut animation) = media.animation.unwrap();
         animation.read_next().unwrap();
         assert_eq!(calls.get(), 3);
         assert!(matches!(animation.source, Source::Decode { cache: None, .. }));
+    }
+
+    #[test]
+    fn known_counts_skip_unaffordable_loops_before_collecting_frames() -> Result<()> {
+        let bytes = 1024 * 1024 * 4;
+        assert!(Cache::start(2, Some(128), bytes).is_some());
+        assert!(Cache::start(2, Some(129), bytes).is_none());
+        assert!(Cache::start(0, Some(usize::MAX), bytes).is_none());
+        assert!(Cache::start(1, Some(2), bytes).is_none());
+        assert!(Cache::start(0, None, bytes).is_some());
+
+        for ext in ["apng", "webp", "avifs"] {
+            let media = crate::load_media(format!("tests/fixtures/decode/cycle.{ext}"))?;
+            let (_, animation) = media.animation.unwrap();
+            assert!(matches!(animation.source, Source::Decode { count: Some(3), .. }));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn file_backed_loops_survive_path_changes_without_cached_frames() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for ext in ["gif", "apng", "webp", "avifs", "jxl"] {
+            let path = dir.path().join("source.bin");
+            let moved = dir.path().join("moved");
+            std::fs::copy(format!("tests/fixtures/decode/cycle.{ext}"), &path)?;
+            let media = crate::load_media(&path)?;
+            assert_eq!(media.prefetched_bytes(), 48 * 32 * 4 * 2);
+            let (_, mut animation) = media.animation.unwrap();
+            let Source::Decode {
+                input: Input::File { .. },
+                cache,
+                ..
+            } = &mut animation.source
+            else {
+                panic!("expected file input for {ext}");
+            };
+            *cache = None;
+            std::fs::rename(&path, &moved)?;
+            std::fs::write(&path, b"different file")?;
+            let third = animation.read_next()?.unwrap();
+            std::fs::remove_file(moved)?;
+            let first = animation.read_next()?.unwrap();
+            assert_eq!(first.pixels, media.first, "{ext}");
+            assert!(!Arc::ptr_eq(&first.pixels, &media.first));
+            assert_ne!(third.pixels, first.pixels);
+            assert!(animation.read_next()?.is_some());
+            assert_eq!(animation.read_next()?.unwrap().pixels, third.pixels);
+            if animation.total_plays == 2 {
+                assert!(animation.read_next()?.is_none());
+                assert!(animation.read_next()?.is_none());
+                assert_eq!(animation.replay()?.pixels, media.first);
+                for _ in 1..6 {
+                    assert!(animation.read_next()?.is_some());
+                }
+
+                assert!(animation.read_next()?.is_none());
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn history_does_not_pin_files_and_cached_replay_needs_no_reader() -> Result<()> {
+        let media = crate::load_media("tests/fixtures/decode/cycle.gif")?;
+        let mut replay = Replay::new(media.animation.as_ref().unwrap());
+        let (_, mut animation) = media.animation.unwrap();
+        let Source::Decode {
+            input: Input::File { file, .. },
+            ..
+        } = &animation.source
+        else {
+            panic!()
+        };
+        let handle = Arc::downgrade(file);
+        let frame_bytes = media.first.as_raw().len();
+        assert_eq!(replay.bytes(&media.first), 2 * frame_bytes);
+        animation.read_next()?;
+        animation.read_next()?;
+        assert!(handle.upgrade().is_none());
+        replay.complete(&animation);
+        assert_eq!(replay.bytes(&media.first), 3 * frame_bytes);
+        let (_, mut restored) = replay.restart(&media.first, || unreachable!()).unwrap();
+        for _ in 2..6 {
+            assert!(restored.read_next()?.is_some());
+        }
+
+        assert!(restored.read_next()?.is_none());
+        assert!(Arc::ptr_eq(&restored.replay()?.pixels, &media.first));
+        Ok(())
     }
 
     #[test]
@@ -558,7 +761,7 @@ mod tests {
         let (playback, mut original) = media.animation.unwrap();
         let third = original.read_next()?.unwrap();
         let fourth = original.read_next()?.unwrap();
-        let (clock, mut resumed) = partial.restart(&media.first);
+        let (clock, mut resumed) = partial.restart(&media.first, || unreachable!()).unwrap();
         assert!(clock.deadline().is_none());
         assert!(Arc::ptr_eq(&clock.next.unwrap().pixels, &playback.next.unwrap().pixels));
         let three = resumed.read_next()?.unwrap();
@@ -567,7 +770,7 @@ mod tests {
         assert!(Arc::ptr_eq(&resumed.read_next()?.unwrap().pixels, &media.first));
         replay.complete(&resumed);
         assert_eq!(replay.bytes(&media.first), 4 * 3 * 4);
-        let (_, mut restored) = replay.restart(&media.first);
+        let (_, mut restored) = replay.restart(&media.first, || unreachable!()).unwrap();
         assert!(Arc::ptr_eq(&restored.read_next()?.unwrap().pixels, &three.pixels));
         for _ in 0..5 {
             assert!(restored.read_next()?.is_some());

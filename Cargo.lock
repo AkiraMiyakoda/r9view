@@ -2782,6 +2782,7 @@ dependencies = [
  "i18n-embed",
  "i18n-embed-fl",
  "image",
+ "image-webp",
  "imgalifier-heif",
  "jxl-oxide",
  "libavif-sys",
