@@ -41,6 +41,27 @@ cargo build --release --locked --bin r9view
 
 **Try the filters.** Press **Ctrl+3** to zoom to 300%, then drag the image until you can see the trees along the shoreline. Press **N** to cycle through filters. The status bar shows the zoom level and active filter. Right-click and choose **Upscale filter** to select one directly.
 
+### Build with static AVIF decoding
+
+For distribution builds, replace `libavif-dev` with the following steps.
+The script builds dav1d 1.5.3 and libavif 1.3.0 in a private prefix. It
+verifies both source archives and installs the license files under
+`share/licenses`. Include those files when distributing the executable.
+
+```sh
+sudo apt install cmake curl meson ninja-build nasm
+prefix="$PWD/target/avif"
+tools/build-avif.sh "$prefix"
+export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export LIBAVIF_STATIC=1
+cargo build --release --locked --bin r9view
+cargo test --locked
+```
+
+The same shell can also run the optional HEVC build below. Both builds
+preserve existing pkg-config search paths. Without these environment
+variables, Cargo uses the system libraries.
+
 ### Build with an optional HEVC plugin
 
 For distribution builds, use the following steps in place of installing
