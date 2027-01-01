@@ -112,7 +112,7 @@ fn timed<T, E>(path: &Path, source: &str, stage: &str, operation: impl FnOnce() 
 }
 
 fn read(path: &Path, source: &str) -> crate::Result<(Prepared, Info)> {
-    let bytes = timed(path, source, "read", || std::fs::read(path))?;
+    let bytes = timed(path, source, "read", || formats::read_image(path))?;
     let len = bytes.len();
     let (image, format) = timed(path, source, "decode", || formats::prepare(bytes.into()))?;
     let animated = matches!(&image, Prepared::Raster(media) if media.animation.is_some());

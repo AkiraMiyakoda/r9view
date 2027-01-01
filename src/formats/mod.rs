@@ -14,6 +14,7 @@ mod svg;
 use std::io::Cursor;
 
 use detect::detect;
+pub(crate) use detect::read_image;
 use i18n_embed_fl::fl;
 use image::AnimationDecoder;
 use image::DynamicImage;

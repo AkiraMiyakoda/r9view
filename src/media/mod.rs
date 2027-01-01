@@ -28,7 +28,7 @@ pub fn load_media(path: impl AsRef<Path>) -> Result<Media> {
 
 pub fn load_with_info(path: impl AsRef<Path>) -> Result<(Media, status::Info)> {
     let path = path.as_ref();
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = formats::read_image(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode_with_info(path, bytes)
 }
 

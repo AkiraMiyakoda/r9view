@@ -4,37 +4,140 @@
 // https://opensource.org/licenses/MIT
 
 //! Identify the container without decoding pixels or consulting the file name.
+use std::fs::File;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
+use std::ops::Range;
+use std::path::Path;
+
+use i18n_embed_fl::fl;
 use image::ImageFormat;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
 use super::Format;
+use crate::Result;
+use crate::i18n::LOADER;
 
-const SVG_PREFIX: usize = 64 * 1024;
+// The SVG root must occur within this prefix. Also bound storage for ftyp probing.
+const PREFIX_LIMIT: usize = 64 * 1024;
+// Includes the longest raster signature and the extended BMFF box header.
+const HEADER: usize = 16;
+
+/// Only buffer the full file after a supported signature is found. Decoder
+/// selection still uses the final snapshot, including any late AVIF brands.
+pub(crate) fn read_image(path: &Path) -> Result<Vec<u8>> {
+    read_supported(File::open(path)?)
+}
+
+fn read_supported(mut input: impl Read + Seek) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(HEADER);
+    input.by_ref().take(HEADER as u64).read_to_end(&mut bytes)?;
+    let supported = match header(&bytes) {
+        Some(Header::Image(_)) => true,
+        Some(Header::Xml) => {
+            input
+                .by_ref()
+                .take((PREFIX_LIMIT - HEADER) as u64)
+                .read_to_end(&mut bytes)?;
+            svg_root(&bytes)
+        }
+        Some(Header::FileType(range)) => probe_file_type(&mut input, &mut bytes, range)?,
+        None => false,
+    };
+    if !supported {
+        return Err(fl!(LOADER, "error-unsupported").into());
+    }
+
+    input.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+// Keep ordinary boxes in the snapshot. Scan additional compatible brands
+// in fixed-size blocks, even if the declared box length is enormous.
+fn probe_file_type(input: &mut (impl Read + Seek), bytes: &mut Vec<u8>, range: Range<usize>) -> std::io::Result<bool> {
+    // Reject a truncated large box before scanning what might be the entire file.
+    if range.end > PREFIX_LIMIT {
+        if input.seek(SeekFrom::End(0))? < range.end as u64 {
+            return Ok(false);
+        }
+
+        input.seek(SeekFrom::Start(HEADER as u64))?;
+    }
+
+    let end = range.end.min(PREFIX_LIMIT);
+    input.take((end - HEADER) as u64).read_to_end(bytes)?;
+    if bytes.len() < end {
+        return Ok(false);
+    }
+
+    if brands(&bytes[range.start..]).is_some() {
+        return Ok(true);
+    }
+
+    let mut remaining = range.end - end;
+    let mut block = Vec::new();
+    while remaining > 0 {
+        let n = remaining.min(PREFIX_LIMIT);
+        block.clear();
+        input.take(n as u64).read_to_end(&mut block)?;
+        if block.len() < n {
+            return Ok(false);
+        }
+
+        if block.as_chunks::<4>().0.iter().any(is_image_brand) {
+            input.seek(SeekFrom::Start(end as u64))?;
+            return Ok(true);
+        }
+
+        remaining -= n;
+    }
+
+    Ok(false)
+}
 
 pub(super) fn detect(bytes: &[u8]) -> Option<Format> {
-    if bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
-        return Some(Format::Jxl);
-    }
-
-    if bytes.get(4..8) == Some(b"ftyp") {
-        return file_type(bytes);
-    }
-
-    match image::guess_format(bytes) {
-        Ok(ImageFormat::Jpeg) => Some(Format::Jpeg),
-        Ok(ImageFormat::Png) => Some(Format::Png),
-        Ok(ImageFormat::Gif) => Some(Format::Gif),
-        Ok(ImageFormat::WebP) => Some(Format::WebP),
-        Ok(ImageFormat::Tiff) => Some(Format::Tiff),
-        Ok(ImageFormat::Bmp) => Some(Format::Bmp),
-        Ok(ImageFormat::Ico) => Some(Format::Ico),
-        Err(_) if svg_root(bytes) => Some(Format::Svg),
-        _ => None,
+    match header(bytes)? {
+        Header::Image(format) => Some(format),
+        Header::FileType(range) => brands(bytes.get(range)?),
+        Header::Xml => svg_root(bytes).then_some(Format::Svg),
     }
 }
 
-fn file_type(bytes: &[u8]) -> Option<Format> {
+enum Header {
+    Image(Format),
+    FileType(Range<usize>),
+    Xml,
+}
+
+fn header(bytes: &[u8]) -> Option<Header> {
+    if bytes.starts_with(&[0xff, 0x0a]) || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n") {
+        return Some(Header::Image(Format::Jxl));
+    }
+
+    if bytes.get(4..8) == Some(b"ftyp") {
+        return file_type(bytes).map(Header::FileType);
+    }
+
+    let format = match image::guess_format(bytes) {
+        Ok(ImageFormat::Jpeg) => Format::Jpeg,
+        Ok(ImageFormat::Png) => Format::Png,
+        Ok(ImageFormat::Gif) => Format::Gif,
+        Ok(ImageFormat::WebP) => Format::WebP,
+        Ok(ImageFormat::Tiff) => Format::Tiff,
+        Ok(ImageFormat::Bmp) => Format::Bmp,
+        Ok(ImageFormat::Ico) => Format::Ico,
+        Err(_) => {
+            let start = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes).trim_ascii_start();
+            return (start.is_empty() || start.starts_with(b"<")).then_some(Header::Xml);
+        }
+        _ => return None,
+    };
+    Some(Header::Image(format))
+}
+
+fn file_type(bytes: &[u8]) -> Option<Range<usize>> {
     let size = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
     let (start, end) = match size {
         // A box extending to EOF leaves no room for image data.
@@ -45,31 +148,36 @@ fn file_type(bytes: &[u8]) -> Option<Format> {
         ),
         _ => (8, size as usize),
     };
-    let (fields, trailing) = bytes.get(start..end)?.as_chunks::<4>();
-    let [major, _minor_version, compatible @ ..] = fields else {
+    (end >= start + 8 && end % 4 == 0).then_some(start..end)
+}
+
+fn is_heic(brand: &[u8; 4]) -> bool {
+    matches!(brand, b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis")
+}
+
+fn is_image_brand(brand: &[u8; 4]) -> bool {
+    is_heic(brand) || matches!(brand, b"mif1" | b"msf1" | b"avif" | b"avis")
+}
+
+fn brands(bytes: &[u8]) -> Option<Format> {
+    let [major, _minor_version, compatible @ ..] = bytes.as_chunks::<4>().0 else {
         return None;
     };
-    if !trailing.is_empty() {
-        return None;
-    }
-
     let mut brands = std::iter::once(major).chain(compatible);
     if brands.clone().any(|b| matches!(b, b"avif" | b"avis")) {
         return Some(Format::Avif);
     }
 
     // Keep the HEIC label tied to the major brand, regardless of compatibility order.
-    let is_heic = |b: &[u8; 4]| matches!(b, b"heic" | b"heix" | b"hevc" | b"hevx" | b"heim" | b"heis");
     if is_heic(major) {
         return Some(Format::Heic);
     }
-    brands
-        .any(|b| is_heic(b) || matches!(b, b"mif1" | b"msf1"))
-        .then_some(Format::Heif)
+
+    brands.any(is_image_brand).then_some(Format::Heif)
 }
 
 fn svg_root(bytes: &[u8]) -> bool {
-    let mut reader = Reader::from_reader(&bytes[..bytes.len().min(SVG_PREFIX)]);
+    let mut reader = Reader::from_reader(&bytes[..bytes.len().min(PREFIX_LIMIT)]);
     loop {
         match reader.read_event() {
             Ok(Event::Start(tag) | Event::Empty(tag)) => return tag.local_name().as_ref() == b"svg",
@@ -82,7 +190,70 @@ fn svg_root(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
+
+    #[test]
+    fn rejects_unknown_files_without_reading_the_payload() {
+        for (prefix, consumed) in [
+            (b"not an image".as_slice(), HEADER),
+            (b"<html>", PREFIX_LIMIT),
+            (b"\0\0\0\x18ftypisomavifiso2mp41", 24),
+            (b"\0\0\0\x10ftypisom\0\0\0\0avif", 16),
+        ] {
+            let mut bytes = prefix.to_vec();
+            bytes.resize(2 * PREFIX_LIMIT, 0);
+            let mut input = Cursor::new(bytes);
+            let err = read_supported(&mut input).unwrap_err();
+            assert_eq!(err.to_string(), fl!(LOADER, "error-unsupported"));
+            assert_eq!(input.position(), consumed as u64);
+        }
+    }
+
+    #[test]
+    fn large_file_type_scans_only_brands_and_preserves_the_snapshot() {
+        let end = 2 * PREFIX_LIMIT + 4;
+        let mut bytes = b"\0\0\0\x01ftyp".to_vec();
+        bytes.extend_from_slice(&(end as u64).to_be_bytes());
+        bytes.extend_from_slice(b"isomavif"); // The minor version is not a brand.
+        bytes.resize(end, 0);
+        bytes.extend_from_slice(b"heic payload");
+        let mut input = Cursor::new(&bytes);
+        assert!(read_supported(&mut input).is_err());
+        assert_eq!(input.position(), end as u64);
+
+        bytes[end - 4..end].copy_from_slice(b"avis");
+        assert_eq!(read_supported(Cursor::new(&bytes)).unwrap(), bytes);
+        bytes[16..20].copy_from_slice(b"heic");
+        let snapshot = read_supported(Cursor::new(&bytes)).unwrap();
+        assert_eq!(detect(&snapshot), Some(Format::Avif));
+        assert!(read_supported(Cursor::new(&bytes[..end - 1])).is_err());
+    }
+
+    #[test]
+    fn oversized_declaration_does_not_require_a_matching_allocation() {
+        let bytes = b"\0\0\0\x01ftyp\x7f\xff\xff\xff\xff\xff\xff\xfcavif\0\0\0\0";
+        assert!(read_supported(Cursor::new(bytes)).is_err());
+    }
+
+    #[test]
+    fn signature_probe_preserves_short_files_and_svg_boundary() {
+        for bytes in [
+            b"\xff\x0a".as_slice(),
+            b"<svg/>",
+            b"\xef\xbb\xbf  <svg/>",
+            b"\xff\x0a\0\0ftyp",
+        ] {
+            assert_eq!(read_supported(Cursor::new(bytes)).unwrap(), bytes);
+        }
+
+        let mut bytes = vec![b' '; PREFIX_LIMIT - 6];
+        bytes.extend_from_slice(b"<svg/>trailing data");
+        assert_eq!(read_supported(Cursor::new(&bytes)).unwrap(), bytes);
+        bytes.insert(0, b' ');
+        assert!(read_supported(Cursor::new(bytes)).is_err());
+    }
 
     #[test]
     fn only_image_brands_select_a_decoder() {
@@ -136,7 +307,7 @@ mod tests {
 
     #[test]
     fn svg_detection_stops_at_prefix_limit() {
-        let mut bytes = vec![b' '; SVG_PREFIX];
+        let mut bytes = vec![b' '; PREFIX_LIMIT];
         bytes.extend_from_slice(b"<svg/>");
         assert_eq!(detect(&bytes), None);
         assert_eq!(detect(&bytes[6..]), Some(Format::Svg));
