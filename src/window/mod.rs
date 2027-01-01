@@ -27,6 +27,7 @@ use r9view::render::ToastHit;
 use r9view::status;
 use r9view::view::Direction;
 use r9view::view::Scale;
+use r9view::view::ScaleFilters;
 use r9view::view::ViewMode;
 use winit::event::ElementState;
 use winit::event::MouseButton;
@@ -112,6 +113,8 @@ pub(crate) struct View {
     popup: Option<Box<dyn NativeMenu>>,
     mode: ViewMode,
     last_fit: ViewMode,
+    // Include viewer shortcuts and menu selections, but exclude unsaved previews.
+    session_filters: ScaleFilters,
     window: Arc<Window>,
     instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
@@ -211,6 +214,7 @@ impl View {
                 ViewMode::ShrinkOnly => ViewMode::ShrinkOnly,
                 _ => ViewMode::Fit,
             },
+            session_filters: renderer.scale_filters,
             window,
             instance,
             surface,
@@ -634,7 +638,10 @@ impl View {
                     self.zoom(mode, cursor);
                 }
             }
-            Action::Filter(scale, filter) => self.renderer.scale_filters.set(scale, filter),
+            Action::Filter(scale, filter) => {
+                self.session_filters.set(scale, filter);
+                self.renderer.scale_filters.set(scale, filter);
+            }
         }
         None
     }

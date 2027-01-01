@@ -256,7 +256,6 @@ pub(crate) struct Settings {
     painter: egui_wgpu::Renderer,
     repaint_at: Option<Instant>,
     editor: Editor,
-    initial: ScaleFilters,
     previous: Config,
 }
 
@@ -313,7 +312,6 @@ impl Settings {
             painter,
             repaint_at: None,
             editor,
-            initial: view.renderer.scale_filters,
             previous: defaults.clone(),
         })
     }
@@ -379,7 +377,7 @@ impl Settings {
     }
 
     pub(crate) fn cancel(&self, view: &mut View) {
-        view.renderer.scale_filters = self.initial;
+        view.renderer.scale_filters = view.session_filters;
         view.renderer.background = self.editor.original.view.background_color;
         view.renderer.checkerboard = self.editor.original.checkerboard.clone();
         view.last = None;
@@ -414,7 +412,7 @@ impl Settings {
             action @ (Decision::Save | Decision::Apply) => {
                 let result = self.editor.save();
                 if result.is_ok() {
-                    self.initial = view.renderer.scale_filters;
+                    view.session_filters = view.renderer.scale_filters;
                     view.last = None;
                     view.window.request_redraw();
                 }
