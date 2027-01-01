@@ -4,7 +4,13 @@
 
 ## Format selection
 
-The decoder reads the entire local file into memory and detects its format from the bytes. The suffixes below drive directory scans, chooser filters and status warnings. For example, a PNG named `portrait.jpg` appears in the folder, decodes as PNG and shows a mismatch warning. A PNG named `portrait.bin` can be opened directly but is absent from the folder list.
+The viewer identifies images by content. The suffixes below drive directory scans, chooser filters and status warnings. For example, a PNG named `portrait.jpg` appears in the folder, decodes as PNG and shows a mismatch warning. A PNG named `portrait.bin` can be opened directly but is absent from the folder list.
+
+Direct opens, navigation, prefetch and library file loads check the header before buffering the full file.
+
+1. Read up to 16 bytes. This covers the fixed raster signatures and the extended ISO base media box header. Reject unknown data immediately unless it could start an XML document or contains an initial `ftyp` box.
+2. For possible SVG, inspect at most the first 64 KiB. For `ftyp`, check the major and compatible brands within the declared box, skipping the minor version. Boxes larger than 64 KiB require a seekable input. Check their length against the file size and scan additional brands in blocks of at most 64 KiB. A non-image box can require scanning the entire box.
+3. Only after finding a supported signature, finish reading the file through the same open handle. Select the decoder from the complete byte snapshot. A supported signature alone does not guarantee a valid image. A corrupt file with a recognized signature can still be read in full before decoding fails.
 
 | Detected format | Recognized suffixes | Selection and decoding |
 | --- | --- | --- |
