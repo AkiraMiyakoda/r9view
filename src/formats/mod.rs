@@ -10,6 +10,7 @@ mod avif;
 mod decode_tests;
 mod detect;
 mod ico;
+mod jpeg;
 mod jxl;
 mod svg;
 
@@ -121,7 +122,7 @@ pub(crate) fn prepare(input: Input, format: Format) -> Result<Prepared> {
         Format::Png => apng::decode(input.clone()),
         Format::WebP => webp(input.clone()),
         Format::Heic | Format::Heif => heif(input.buffered()?),
-        Format::Jpeg => raster(ImageFormat::Jpeg),
+        Format::Jpeg => jpeg::decode(input.cursor()),
         Format::Tiff => raster(ImageFormat::Tiff),
         Format::Bmp => raster(ImageFormat::Bmp),
         Format::Ico => ico::decode(&input),

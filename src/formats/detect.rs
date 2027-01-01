@@ -35,6 +35,7 @@ pub(crate) fn read_image(path: &Path) -> Result<(Input, Format)> {
     if matches!(
         format,
         Format::Gif
+            | Format::Jpeg
             | Format::Png
             | Format::WebP
             | Format::Avif

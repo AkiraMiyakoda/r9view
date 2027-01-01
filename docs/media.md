@@ -10,7 +10,7 @@ Direct opens, navigation, prefetch and library file loads check the header befor
 
 1. Read up to 16 bytes. This covers the fixed raster signatures and the extended ISO base media box header. Reject unknown data immediately unless it could start an XML document or contains an initial `ftyp` box.
 2. For possible SVG, inspect at most the first 64 KiB. For `ftyp`, check the major and compatible brands within the declared box, skipping the minor version. Boxes larger than 64 KiB require a seekable input. Check their length against the file size and scan additional brands in blocks of at most 64 KiB. A non-image box can require scanning the entire box.
-3. For BMP, TIFF, ICO, GIF, PNG, WebP, AVIF and JPEG XL in regular files with a known positive size, pass the open file to the decoder. Other inputs use a complete byte snapshot after the probe succeeds. The library also accepts caller-supplied snapshots. A supported signature alone does not guarantee a valid image.
+3. For JPEG, BMP, TIFF, ICO, GIF, PNG, WebP, AVIF and JPEG XL in regular files with a known positive size, pass the open file to the decoder. Other inputs use a complete byte snapshot after the probe succeeds. The library also accepts caller-supplied snapshots. A supported signature alone does not guarantee a valid image.
 
 | Detected format | Recognized suffixes | Selection and decoding |
 | --- | --- | --- |
@@ -36,9 +36,28 @@ Direct opens, navigation, prefetch and library file loads check the header befor
 
 ## File-backed still images
 
+JPEG uses a 64 KiB buffer. Short backward seeks during lookahead reuse buffered bytes. For both sequential and progressive JPEG, the viewer checks the frame budget after reading the headers, decodes directly to RGBA8 with `zune-jpeg` and applies EXIF orientation. Progressive decoding can require additional memory for coefficients.
+
 PNG, BMP, TIFF and WebP use buffered reads and can seek to the required metadata and pixel data. ICO scans the directory one entry at a time and presents the chosen entry as a single-icon file. Reads stay within the selected PNG or bitmap payload, including any bitmap transparency mask. An entry extending beyond the file is an error.
 
-The viewer releases the file after decoding a still. This avoids a separate whole-file input buffer. A codec may still read the entire file, and the viewer needs the full decoded image for display. JPEG, HEIC, HEIF and SVG still use encoded byte snapshots.
+The viewer releases the file after decoding a still. This avoids a separate whole-file input buffer. A codec may still read the entire file, and the viewer needs the full decoded image for display. HEIC, HEIF and SVG still use encoded byte snapshots.
+
+### Why the viewer uses zune-jpeg directly
+
+The viewer needs bounded input buffering for both baseline and progressive JPEG and an RGBA8 frame for display. Calling `zune-jpeg` directly retains the decoder used by `image` while allowing a seekable input and direct RGBA8 output. The incremental API in `libjpeg-turbo-rs` returned RGB for the baseline color sample, so the viewer also needed a separate RGBA conversion. Its whole-file API was fastest on that sample but required the complete encoded input.
+
+The following figures come from a standalone comparison of the four approaches. Each cell gives median decode time in milliseconds and median peak process RSS in MiB.
+
+| Input path | Baseline 4:2:0 | Progressive 4:2:0 |
+| --- | ---: | ---: |
+| Previous `image` 0.25.10 snapshot | 33.35 / 60.79 | 63.96 / 61.16 |
+| `zune-jpeg` 0.5.19 with buffered seeking | 22.61 / 34.91 | 54.25 / 60.30 |
+| `libjpeg-turbo-rs` 0.10.3 incremental | 37.33 / 58.61 | 63.99 / 58.54 |
+| `libjpeg-turbo-rs` 0.10.3 whole file | 17.87 / 35.80 | 54.58 / 47.54 |
+
+The benchmark used the lake screenshot upscaled to 3840 × 2160 and encoded at quality 92. It timed file open through oriented RGBA8 output, excluding rendering, over 11 warm-cache runs per case on one Intel Core Ultra 7 270K Plus core with Rust 1.89.0 release builds. These measurements describe the prototypes. The progressive sample showed little reduction in peak RSS.
+
+Two additional tests measured bytes returned by file reads, including repeated reads. With the progressive file padded to 128 MiB after the end marker, `zune-jpeg` read 1.06 MiB while the incremental turbo API read all 128 MiB. On a separate 10.5 MiB noise image, the default `BufReader` discarded buffered data during repeated lookahead seeks, resulting in 876.9 MiB of reads. A 64 KiB buffer with `seek_relative` reduced that to 10.69 MiB.
 
 ## File-backed playback
 
