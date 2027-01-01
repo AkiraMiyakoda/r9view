@@ -15,13 +15,13 @@ i18n-embed = { version = "0.16", features = ["desktop-requester", "fluent-system
 i18n-embed-fl = "0.10"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 image-webp = "0.2.5"
-imgalifier-heif = "0.1"
 jxl-oxide = "0.12"
 png = "0.18"
 pollster = "0.4"
 quick-xml = "0.41"
 resvg = "0.51"
 rust-embed = { version = "8", features = ["debug-embed"] }
+scopeguard = "1.2"
 tempfile = "3.27"
 toml_edit = "0.25"
 wgpu = "24.0"

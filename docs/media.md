@@ -10,7 +10,7 @@ Direct opens, navigation, prefetch and library file loads check the header befor
 
 1. Read up to 16 bytes. This covers the fixed raster signatures and the extended ISO base media box header. Reject unknown data immediately unless it could start an XML document or contains an initial `ftyp` box.
 2. For possible SVG, inspect at most the first 64 KiB. For `ftyp`, check the major and compatible brands within the declared box, skipping the minor version. Boxes larger than 64 KiB require a seekable input. Check their length against the file size and scan additional brands in blocks of at most 64 KiB. A non-image box can require scanning the entire box.
-3. For JPEG, BMP, TIFF, ICO, GIF, PNG, WebP, AVIF and JPEG XL in regular files with a known positive size, pass the open file to the decoder. Other inputs use a complete byte snapshot after the probe succeeds. The library also accepts caller-supplied snapshots. A supported signature alone does not guarantee a valid image.
+3. For every supported format except SVG, pass the open file to the decoder when it is a regular file with a known positive size. Other inputs use a complete byte snapshot after the probe succeeds. The library also accepts caller-supplied snapshots. A supported signature alone does not guarantee a valid image.
 
 | Detected format | Recognized suffixes | Selection and decoding |
 | --- | --- | --- |
@@ -38,9 +38,11 @@ Direct opens, navigation, prefetch and library file loads check the header befor
 
 JPEG uses a 64 KiB buffer. Short backward seeks during lookahead reuse buffered bytes. For both sequential and progressive JPEG, the viewer checks the frame budget after reading the headers, decodes directly to RGBA8 with `zune-jpeg` and applies EXIF orientation. Progressive decoding can require additional memory for coefficients.
 
+HEIC and HEIF use libheif with buffered read and seek callbacks on the same open file. A primary image takes precedence. For a sequence without a top-level image, decode only the first sample of the first visual track, ignoring edit lists. The decoder applies container transformations and returns interleaved RGBA8. The viewer checks dimensions before decoding and again when copying the rows, and converts premultiplied alpha to straight alpha. The single-frame pixel budget also applies to libheif's image size limit.
+
 PNG, BMP, TIFF and WebP use buffered reads and can seek to the required metadata and pixel data. ICO scans the directory one entry at a time and presents the chosen entry as a single-icon file. Reads stay within the selected PNG or bitmap payload, including any bitmap transparency mask. An entry extending beyond the file is an error.
 
-The viewer releases the file after decoding a still. This avoids a separate whole-file input buffer. A codec may still read the entire file, and the viewer needs the full decoded image for display. HEIC, HEIF and SVG still use encoded byte snapshots.
+The viewer releases the file after decoding a still. This avoids a separate whole-file input buffer. A codec may still read the entire file, and the viewer needs the full decoded image for display. SVG still uses an encoded byte snapshot.
 
 ### Why the viewer uses zune-jpeg directly
 

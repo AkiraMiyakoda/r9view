@@ -9,6 +9,7 @@ mod avif;
 #[cfg(test)]
 mod decode_tests;
 mod detect;
+mod heif;
 mod ico;
 mod jpeg;
 mod jxl;
@@ -31,7 +32,6 @@ use crate::animation::Bytes;
 use crate::animation::Media;
 use crate::animation::Stream;
 use crate::animation::check_frame_size;
-use crate::animation::max_frame_pixels;
 use crate::i18n::LOADER;
 use crate::media::input::Input;
 
@@ -121,7 +121,7 @@ pub(crate) fn prepare(input: Input, format: Format) -> Result<Prepared> {
         Format::Gif => Media::gif_input(input.clone()),
         Format::Png => apng::decode(input.clone()),
         Format::WebP => webp(input.clone()),
-        Format::Heic | Format::Heif => heif(input.buffered()?),
+        Format::Heic | Format::Heif => heif::decode(&input),
         Format::Jpeg => jpeg::decode(input.cursor()),
         Format::Tiff => raster(ImageFormat::Tiff),
         Format::Bmp => raster(ImageFormat::Bmp),
@@ -130,24 +130,6 @@ pub(crate) fn prepare(input: Input, format: Format) -> Result<Prepared> {
     };
     input.check()?;
     Ok(Prepared::Raster(pixels?))
-}
-
-fn heif(bytes: &[u8]) -> Result<Media> {
-    let limits = imgalifier_heif::Limits {
-        max_pixels: max_frame_pixels(),
-        ..Default::default()
-    };
-    let decoder = imgalifier_heif::Decoder::new(bytes, imgalifier_heif::hevc::HevcBackend::default(), limits)?;
-    // Some derived images lack explicit dimensions. Keep the decoder's own
-    // size checks active and verify the actual output in either case.
-    if let Ok(info) = decoder.info() {
-        check_frame_size(info.width, info.height)?;
-    }
-    let pic = decoder.decode_primary()?;
-    check_frame_size(pic.width, pic.height)?;
-    Ok(Media::still(
-        RgbaImage::from_raw(pic.width, pic.height, pic.data).ok_or("invalid HEIF pixels")?,
-    ))
 }
 
 // Use the underlying WebP decoder directly so the cache decision can use
