@@ -1,0 +1,73 @@
+# Verification
+
+[Specification index](README.md) · [Build prerequisites](../README.md) · [Test fixtures](../tests/fixtures)
+
+## Automated checks
+
+Run from the repository root with the minimum Rust version in [Cargo.toml](../Cargo.toml). The initial specification uses Rust 1.89.0.
+
+```sh
+cargo +1.89.0 check --locked --all-targets
+cargo +1.89.0 test --locked
+```
+
+| Behavior | Where to check |
+| --- | --- |
+| Natural sorting, position of unlisted names, boundary conditions | [Folder tests](../src/app/folder.rs) |
+| Still image selection, frame sequences, loop counts and SVG references | [Format fixtures](../tests/formats.rs) |
+| Playback deadlines and pause state | [Animation tests](../src/media/animation.rs) |
+| Zoom calculations and scrollbar geometry | [View tests](../src/render/view.rs) and [scroll tests](../src/ui/scroll.rs) |
+| Export naming, output pixels and replacement checks | [Save tests](../src/media/save.rs) |
+| Configuration completion, persistence and key collisions | [CLI tests](../tests/config.rs), [file tests](../src/config/file.rs) and [keymap tests](../src/config/keymap.rs) |
+| Settings controls, draft changes and shortcut capture | [Settings UI tests](../src/window/settings/ui_tests.rs) and [shortcut capture tests](../src/window/settings/keys.rs) |
+
+Two additional tests require a wgpu adapter and a Japanese system font respectively. Run them explicitly on a suitable host.
+
+```sh
+cargo +1.89.0 test --locked -- --ignored
+```
+
+## Offscreen rendering
+
+The [GPU verifier](../src/bin/verify-gpu.rs) renders into textures and reads the pixels back. It writes diagnostic images under `results/`, replacing previous captures of the same name. Create this directory before running the verifier.
+
+```sh
+mkdir -p results
+cargo +1.89.0 run --locked --bin verify-gpu
+cargo +1.89.0 run --locked --bin compare -- tests/fixtures/position.png results/position-buffer.png 144 44
+```
+
+- For actual size, the full frame must match the reference, including margins and clipped edges. At 800 × 600 the 512 × 512 position fixture starts at (144, 44). The [comparison tool](../src/bin/compare.rs) must report 262,144 compared pixels and zero mismatches.
+- Reducing the black and white checker fixture to 256 × 256 with Area must produce a uniform gray within one code value of 188 in every channel.
+- The verifier also exercises [filter references](../src/bin/verify-gpu/reference.rs), transparency, orientation, animation, SVG, transitions and UI overlays. Record the adapter and backend when investigating a difference. A software adapter can run these checks.
+
+## Interactive acceptance scenarios
+
+Use a temporary folder with disposable files and a separate configuration and state directory. For example, after building the viewer, run the following in a fresh shell. Keep that shell for subsequent launches.
+
+```sh
+cargo +1.89.0 build --locked --bin r9view
+work=$(mktemp -d) || exit 1
+export XDG_CONFIG_HOME="$work/config" XDG_STATE_HOME="$work/state"
+mkdir "$work/images"
+cp tests/fixtures/position.png "$work/images/photo2.png"
+cp tests/fixtures/checker.png "$work/images/photo10.png"
+cp tests/fixtures/position.png "$work/images/photo.bin"
+printf 'invalid image' > "$work/images/photo3.png"
+target/debug/r9view --write-config
+target/debug/r9view "$work/images"
+```
+
+| Scenario | Steps | Expected observation |
+| --- | --- | --- |
+| [Directory navigation](viewer.md#directory-snapshot) | With defaults, press Right twice, then Left. Wait for each navigation to finish before pressing the next key. | Start at `photo2.png` (1 of 3). Skip the corrupt entry to `photo10.png` (3 of 3), stop there, then return to the first file. |
+| [Content detection](media.md#format-selection) | Open `photo.bin` directly. Open a copy named `photo.jpg` next. | Both decode as PNG and warn about the suffix. Only the JPEG-named copy receives a list position after scanning. |
+| [Zoom and scroll](rendering.md#scrolling) | Choose a size larger than the viewport. Pan, then Ctrl+wheel over a recognizable point away from the edges. | The point stays under the pointer within rounding and scroll limits. Fit restores the entire picture. |
+| [Animation](media.md#playback-clock) | Open `tests/fixtures/bounce.gif`. Press Space, wait and press Space again. | Motion stops, the animation indicator remains and playback resumes from the held frame. |
+| [Edits and output](desktop.md#copy-drag-and-export) | Rotate a non-square transparent image, zoom in, copy, Ctrl+drag to a file manager and save as PNG. | Paste and PNG show the entire rotated frame with alpha. The drag offers the original file. Save As leaves the source selected and the rotation active. |
+| [Preview and persistence](configuration.md#editing-settings) | Apply a white background, preview black and export the rotated image as JPEG. Cancel settings. | Fully transparent regions away from edges export as white. The viewer returns to the applied background. |
+| [Shortcut activation](configuration.md#shortcut-reference) | In an empty window, remove all Open bindings, apply, then restore the defaults on the Key Bindings page and save. | The open hint loses its shortcut and Ctrl+O stops working. Restoring defaults reactivates both immediately. |
+| [Concurrent changes](configuration.md#loading-and-writing) | With a preference edit pending, change a different effective preference in `config.toml` externally and apply the draft. | Saving is blocked. The editor retains the draft and the external change survives. |
+| [Window restoration](configuration.md#window-state) | Resize a normal window, maximize, close, relaunch and unmaximize. | With restoration enabled, the viewer starts maximized and restores the prior normal size within the monitor bounds. |
+
+Repeat chooser, clipboard, drop, outgoing drag and context menu checks with `--wayland` and `--x11` on supported desktops. Confirm that chooser cancellation leaves the image unchanged and a directory drop opens its first readable candidate. Check [backend differences](desktop.md#backend-differences) when interpreting placement and clipboard ownership. Offscreen pixel comparisons do not exercise the desktop portal, compositor or receiving application.
