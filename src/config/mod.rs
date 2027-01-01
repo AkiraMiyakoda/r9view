@@ -83,14 +83,14 @@ macro_rules! choices {
     };
 }
 
-// Manual zoom is session state. Only automatic sizing and actual size can be startup modes.
+// Only the fixed zoom presets from the menu can be saved as percentages.
 impl Field for ViewMode {
     fn parse(value: &Value) -> Option<Self> {
         match value.as_str()? {
             "fit" => Some(Self::Fit),
             "shrink_only" => Some(Self::ShrinkOnly),
             "actual" => Some(Self::Actual),
-            _ => None,
+            name => Self::from_digit((2..=9).find(|n| name == format!("{n}00%"))?),
         }
     }
 
@@ -99,7 +99,9 @@ impl Field for ViewMode {
             Self::Fit => Some("fit".into()),
             Self::ShrinkOnly => Some("shrink_only".into()),
             Self::Actual => Some("actual".into()),
-            Self::Zoom(_) => None,
+            Self::Zoom(_) => (2..=9)
+                .find(|&n| Self::from_digit(n) == Some(*self))
+                .map(|n| format!("{n}00%").into()),
         }
     }
 }
@@ -325,4 +327,18 @@ settings! {
 
 pub fn image_cache_limit() -> usize {
     get().memory.image_cache_mib * MIB
+}
+
+#[cfg(test)]
+mod zoom_tests {
+    use super::*;
+
+    #[test]
+    fn initial_zoom_round_trips_every_menu_item() {
+        for (mode, _) in crate::menu::zoom_options() {
+            assert_eq!(ViewMode::parse(&mode.encode().unwrap()), Some(mode));
+        }
+
+        assert_eq!(ViewMode::parse(&Value::from("250%")), None);
+    }
 }

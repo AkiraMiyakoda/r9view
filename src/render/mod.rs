@@ -51,23 +51,9 @@ pub(crate) fn linear(rgb: [u8; 3]) -> [f64; 3] {
     })
 }
 
-fn background() -> Color {
-    let [r, g, b] = linear(crate::config::get().view.background_color);
+fn background(rgb: [u8; 3]) -> Color {
+    let [r, g, b] = linear(rgb);
     Color { r, g, b, a: 1. }
-}
-
-fn shader_settings(config: &crate::config::Config) -> std::collections::HashMap<String, f64> {
-    let board = &config.checkerboard;
-    let bg = config.view.background_color;
-    let mut values = std::collections::HashMap::new();
-    values.insert("tile_size".into(), board.size as f64);
-    for (name, color) in [("margin", bg), ("light", board.color1), ("dark", board.color2)] {
-        let channels = linear(if board.enabled { color } else { bg });
-        for (channel, value) in ["r", "g", "b"].into_iter().zip(channels) {
-            values.insert(format!("{name}_{channel}"), value);
-        }
-    }
-    values
 }
 
 fn opacity(elapsed: Duration) -> f32 {
@@ -163,6 +149,8 @@ pub struct Renderer {
     pub scroll: Scroll,
     pub theme: Theme,
     pub scale_filters: ScaleFilters,
+    pub background: [u8; 3],
+    pub checkerboard: crate::config::Checkerboard,
     source: Texture,
     rows_dirty: bool,
     fade_pipeline: RenderPipeline,
@@ -273,7 +261,7 @@ impl Renderer {
         let texture = Self::upload(gpu, image)?;
         let offset = d.create_buffer(&BufferDescriptor {
             label: Some("display rect and orientation"),
-            size: 64,
+            size: 112,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -284,7 +272,7 @@ impl Renderer {
             ),
         });
         let config = crate::config::get();
-        let constants = shader_settings(config);
+
         let make_pipeline = |shader: &ShaderModule, entry, format: TextureFormat| {
             d.create_render_pipeline(&RenderPipelineDescriptor {
                 label: None,
@@ -293,10 +281,7 @@ impl Renderer {
                     module: shader,
                     entry_point: Some("vs"),
                     buffers: &[],
-                    compilation_options: PipelineCompilationOptions {
-                        constants: &constants,
-                        ..Default::default()
-                    },
+                    compilation_options: PipelineCompilationOptions { ..Default::default() },
                 },
                 fragment: Some(FragmentState {
                     module: shader,
@@ -306,10 +291,7 @@ impl Renderer {
                         blend: (entry == "crossfade").then_some(BlendState::ALPHA_BLENDING),
                         write_mask: ColorWrites::ALL,
                     })],
-                    compilation_options: PipelineCompilationOptions {
-                        constants: &constants,
-                        ..Default::default()
-                    },
+                    compilation_options: PipelineCompilationOptions { ..Default::default() },
                 }),
                 primitive: Default::default(),
                 depth_stencil: None,
@@ -373,6 +355,8 @@ impl Renderer {
                 upscale: config.view.upscale_filter,
                 downscale: config.view.downscale_filter,
             },
+            background: config.view.background_color,
+            checkerboard: config.checkerboard.clone(),
             source: texture,
             rows_dirty: false,
             fade: None,
@@ -410,6 +394,8 @@ impl Renderer {
     ) -> Result<()> {
         let mut next = Self::new_image(gpu, first, format, animated)?;
         next.theme = self.theme;
+        next.background = self.background;
+        next.checkerboard = self.checkerboard.clone();
         next.scale_filters = self.scale_filters;
         if let Some(Transition {
             mode,
@@ -450,6 +436,10 @@ impl Renderer {
                     BindGroupEntry {
                         binding: 0,
                         resource: BindingResource::TextureView(&snapshot.create_view(&Default::default())),
+                    },
+                    BindGroupEntry {
+                        binding: 1,
+                        resource: next.offset.as_entire_binding(),
                     },
                     BindGroupEntry {
                         binding: 3,
@@ -526,10 +516,10 @@ impl Renderer {
     }
 
     fn pass(
-        encoder: &mut CommandEncoder, view: &TextureView, pipeline: &RenderPipeline, group: &BindGroup,
+        clear: Color, encoder: &mut CommandEncoder, view: &TextureView, pipeline: &RenderPipeline, group: &BindGroup,
         clip: Option<(u32, u32, u32, u32)>,
     ) {
-        Self::render_pass(encoder, view, pipeline, group, clip, LoadOp::Clear(background()));
+        Self::render_pass(encoder, view, pipeline, group, clip, LoadOp::Clear(clear));
     }
 
     fn render_pass(
@@ -638,11 +628,26 @@ impl Renderer {
                 .uniforms()
                 .unwrap_or((self.orientation, 0, [0.; 4], [0.; 4]));
         let [fx, fy, transpose, _] = orientation.flags();
-        let mut params = [0u8; 64];
+        let clear = background(self.background);
+        let mut params = [0u8; 112];
+        let board = &self.checkerboard;
+        let rgb = |color| linear(color).map(|c| c as f32);
+        let checker = |color| {
+            rgb(if board.enabled { color } else { self.background })
+                .into_iter()
+                .chain([0.])
+        };
         let words = [x, y, w as i32, h as i32, fx, fy, transpose, motion]
             .into_iter()
             .map(i32::to_ne_bytes)
-            .chain(rect.into_iter().chain(projection).map(f32::to_ne_bytes));
+            .chain(
+                rect.into_iter()
+                    .chain(projection)
+                    .chain(rgb(self.background))
+                    .map(f32::to_ne_bytes),
+            )
+            .chain([(board.size as i32).to_ne_bytes()])
+            .chain(checker(board.color1).chain(checker(board.color2)).map(f32::to_ne_bytes));
         for (dst, word) in params.as_chunks_mut::<4>().0.iter_mut().zip(words) {
             *dst = word;
         }
@@ -650,7 +655,7 @@ impl Renderer {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         let view = target.create_view(&Default::default());
         if motion != 0 {
-            Self::pass(&mut encoder, &view, &self.pipeline, &self.group, None);
+            Self::pass(clear, &mut encoder, &view, &self.pipeline, &self.group, None);
         } else if let (Some(filters), Some(scale)) = (&mut self.filters, Scale::between(self.dimensions, (w, h))) {
             let filter = self.scale_filters.get(scale);
             // Clip the draw only, keeping the full image rect for filter coordinates.
@@ -702,6 +707,7 @@ impl Renderer {
                 });
                 if refresh {
                     Self::pass(
+                        clear,
                         &mut encoder,
                         &pass.rows,
                         &passes.horizontal,
@@ -711,15 +717,29 @@ impl Renderer {
                     pass.key = key;
                     self.rows_dirty = false;
                 }
-                Self::pass(&mut encoder, &view, &passes.vertical, &pass.group, clip);
+                Self::pass(clear, &mut encoder, &view, &passes.vertical, &pass.group, clip);
                 filters.cached_row_pass = Some(pass);
             } else if filter == Filter::Nearest {
-                Self::pass(&mut encoder, &view, &filters.nearest, &filters.nearest_input, clip);
+                Self::pass(
+                    clear,
+                    &mut encoder,
+                    &view,
+                    &filters.nearest,
+                    &filters.nearest_input,
+                    clip,
+                );
             } else {
-                Self::pass(&mut encoder, &view, &filters.bilinear, &filters.bilinear_input, clip);
+                Self::pass(
+                    clear,
+                    &mut encoder,
+                    &view,
+                    &filters.bilinear,
+                    &filters.bilinear_input,
+                    clip,
+                );
             }
         } else {
-            Self::pass(&mut encoder, &view, &self.pipeline, &self.group, None);
+            Self::pass(clear, &mut encoder, &view, &self.pipeline, &self.group, None);
         }
 
         if let Some(fade) = &self.fade {

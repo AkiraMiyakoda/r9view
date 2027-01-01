@@ -40,6 +40,6 @@ pub(crate) fn rect((x, y, w, h): (u32, u32, u32, u32), scale: f32) -> egui::Rect
     )
 }
 
-pub(crate) fn bold() -> FontFamily {
+pub fn bold() -> FontFamily {
     FontFamily::Name("Bold".into())
 }

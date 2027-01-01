@@ -100,6 +100,8 @@ impl Source {
 }
 
 struct App {
+    settings: Option<window::settings::Settings>,
+    defaults: Option<r9view::config::Config>,
     theme: Option<Theme>,
     desktop: Option<Desktop>,
     initial_window: Option<window::InitialWindow>,
@@ -248,6 +250,17 @@ impl App {
             }
             Command::Navigate(direction) => self.navigate(direction),
             Command::Open => self.open_dialog(),
+            Command::Settings(page) => {
+                if let Some(settings) = &mut self.settings {
+                    settings.focus(page);
+                } else if let Some(view) = &self.view {
+                    let defaults = self.defaults.get_or_insert_with(|| r9view::config::get().clone());
+                    match window::settings::Settings::new(events, self.backend.as_ref(), view, defaults, page) {
+                        Ok(settings) => self.settings = Some(settings),
+                        Err(error) => self.show_error(error.to_string()),
+                    }
+                }
+            }
             Command::Copy(pixels, orientation) => self.copy(pixels, orientation),
             Command::SaveAs => self.save_as(),
             Command::ShowInFolder => {
@@ -364,6 +377,7 @@ impl ApplicationHandler<Message> for App {
     fn exiting(&mut self, _: &ActiveEventLoop) {
         // run_app consumes the event loop, so dropping App after it returns
         // would leave native resources alive past the display connection.
+        self.settings = None;
         self.desktop = None;
         if let Some(view) = &mut self.view {
             view.dismiss();
@@ -393,6 +407,9 @@ impl ApplicationHandler<Message> for App {
         let (id, event) = match message {
             Message::Desktop(DesktopEvent::Fonts(fonts)) => {
                 fonts.install();
+                if let Some(settings) = &self.settings {
+                    settings.fonts_changed();
+                }
                 if let Some(view) = &mut self.view {
                     view.fonts_changed();
                 }
@@ -402,6 +419,9 @@ impl ApplicationHandler<Message> for App {
                 self.theme = Some(theme);
                 if let Some(view) = &mut self.view {
                     view.set_theme(theme);
+                    if let Some(settings) = &self.settings {
+                        settings.set_theme(view.renderer_theme());
+                    }
                 }
                 return;
             }
@@ -605,11 +625,33 @@ impl ApplicationHandler<Message> for App {
         }
     }
 
-    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         if events.exiting() {
             return;
         }
 
+        if let Some(settings) = &mut self.settings
+            && settings.id() == id
+        {
+            if let Some(view) = &mut self.view {
+                match settings.event(event, view) {
+                    Ok(true) => {
+                        self.defaults = Some(settings.config().clone());
+                        self.settings = None;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        settings.cancel(view);
+                        self.settings = None;
+                        self.show_error(error.to_string());
+                    }
+                }
+            }
+            return;
+        }
+        if self.view.as_ref().is_none_or(|view| view.parent_window().id() != id) {
+            return;
+        }
         if matches!(event, WindowEvent::CloseRequested) {
             events.exit();
             return;
@@ -618,6 +660,14 @@ impl ApplicationHandler<Message> for App {
 
         if let WindowEvent::DroppedFile(path) = event {
             self.dropped(path);
+            return;
+        }
+
+        if let WindowEvent::ThemeChanged(theme) = event {
+            view.set_theme(self.theme.unwrap_or(theme));
+            if let Some(settings) = &self.settings {
+                settings.set_theme(view.renderer_theme());
+            }
             return;
         }
 
@@ -716,6 +766,8 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
         folder,
         scan: None,
         choosing: false,
+        settings: None,
+        defaults: None,
         view: None,
         backend,
         error: None,

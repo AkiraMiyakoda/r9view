@@ -3,9 +3,11 @@
 // This software is released under the MIT License.
 // https://opensource.org/licenses/MIT
 
-//! Startup bindings shared by the viewer, native popups and shortcut labels.
+//! Editable bindings shared by the viewer, native popups and shortcut labels.
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
+use std::sync::RwLock;
+use std::sync::RwLockReadGuard;
 
 use toml_edit::DocumentMut;
 use winit::keyboard::KeyCode;
@@ -17,7 +19,7 @@ use crate::render::Transform;
 use crate::view::ViewMode;
 
 const DEFAULTS: &str = include_str!("../../assets/keymap.toml");
-static MAP: OnceLock<Keymap> = OnceLock::new();
+static MAP: LazyLock<RwLock<Keymap>> = LazyLock::new(|| RwLock::new(defaults()));
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
@@ -158,13 +160,49 @@ fn chord(label: &str) -> Option<(ModifiersState, Input)> {
     Some((mods, input))
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct Binding {
     chord: (ModifiersState, Input),
     action: Action,
     label: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Keymap(Vec<Binding>);
+
+pub fn actions() -> impl Iterator<Item = (&'static str, Action)> {
+    DEFAULTS.lines().filter_map(|line| {
+        let name = line.split_once('=')?.0.trim();
+        Some((name, Action::parse(name)?))
+    })
+}
+
+pub fn shortcut(mods: ModifiersState, input: Input) -> Option<String> {
+    let key = match input {
+        Input::Key(code) => {
+            let name = format!("{code:?}");
+            name.strip_prefix("Key")
+                .or_else(|| name.strip_prefix("Digit"))
+                .unwrap_or(&name)
+                .to_owned()
+        }
+        Input::WheelUp => "WheelUp".to_owned(),
+        Input::WheelDown => "WheelDown".to_owned(),
+    };
+    let mut label = String::new();
+    for (flag, prefix) in [
+        (ModifiersState::CONTROL, "Ctrl+"),
+        (ModifiersState::SHIFT, "Shift+"),
+        (ModifiersState::ALT, "Alt+"),
+        (ModifiersState::SUPER, "Super+"),
+    ] {
+        if mods.contains(flag) {
+            label.push_str(prefix);
+        }
+    }
+    label.push_str(&key);
+    (chord(&label) == Some((mods, input))).then_some(input.display_label(&label))
+}
 
 impl Keymap {
     fn parse(doc: &DocumentMut) -> Result<Self> {
@@ -187,6 +225,64 @@ impl Keymap {
         Ok(map)
     }
 
+    pub fn labels(&self, action: Action) -> impl Iterator<Item = &str> {
+        self.0
+            .iter()
+            .filter(move |b| b.action == action)
+            .map(|b| b.label.as_str())
+    }
+
+    pub fn owner(&self, label: &str) -> Option<Action> {
+        let (mods, input) = chord(label)?;
+        self.lookup(mods, input)
+    }
+
+    pub fn assign(&mut self, label: &str, action: Option<Action>) {
+        let Some(chord) = chord(label) else {
+            return;
+        };
+        self.0.retain(|b| b.chord != chord);
+        if let Some(action) = action {
+            self.0.push(Binding {
+                chord,
+                action,
+                label: label.to_owned(),
+            });
+        }
+    }
+
+    pub fn same_bindings(&self, other: &Self) -> bool {
+        actions().all(|(_, action)| self.labels(action).eq(other.labels(action)))
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = file::path()
+            .ok_or("Missing config directory")?
+            .with_file_name("keymap.toml");
+        let (file, text) = file::ConfigFile::read(&path)?;
+        let mut doc: DocumentMut = text.as_deref().unwrap_or(DEFAULTS).parse()?;
+        fill_missing(&mut doc);
+        let current = Keymap::parse(&doc)?;
+        if !current.same_bindings(&get()) {
+            return Err(format!("{} changed on disk. Restart r9view to reload it.", path.display()).into());
+        }
+
+        for (name, action) in actions() {
+            if self.labels(action).eq(current.labels(action)) {
+                continue;
+            }
+
+            let bindings: toml_edit::Array = self.labels(action).collect();
+            file::set(doc.as_table_mut(), name, Some(bindings.into()));
+        }
+
+        let text = doc.to_string();
+        let updated = Keymap::parse(&text.parse()?)?;
+        file.write(&text)?;
+        *MAP.write().unwrap() = updated;
+        Ok(())
+    }
+
     pub fn lookup(&self, mods: ModifiersState, input: Input) -> Option<Action> {
         self.0.iter().find(|b| b.chord == (mods, input)).map(|b| b.action)
     }
@@ -196,19 +292,23 @@ impl Keymap {
     }
 }
 
-fn load(path: &Path, complete: bool) -> Result<Keymap> {
-    let defaults: DocumentMut = DEFAULTS.parse()?;
-    let (file, text) = file::ConfigFile::read(path)?;
-    let Some(text) = text else {
-        file.write(DEFAULTS)?;
-        return Keymap::parse(&defaults);
-    };
-    let mut doc: DocumentMut = text.parse()?;
+fn fill_missing(doc: &mut DocumentMut) {
+    let defaults: DocumentMut = DEFAULTS.parse().unwrap();
     for (name, item) in defaults.iter() {
         if !doc.contains_key(name) {
             doc.insert(name, item.clone());
         }
     }
+}
+
+fn load(path: &Path, complete: bool) -> Result<Keymap> {
+    let (file, text) = file::ConfigFile::read(path)?;
+    let Some(text) = text else {
+        file.write(DEFAULTS)?;
+        return Ok(defaults());
+    };
+    let mut doc: DocumentMut = text.parse()?;
+    fill_missing(&mut doc);
     let map = Keymap::parse(&doc)?;
     if complete {
         file.write(&doc.to_string())?;
@@ -220,29 +320,54 @@ pub fn complete(path: &Path) -> Result<()> {
     load(path, true).map(drop)
 }
 
-fn defaults() -> Keymap {
+pub fn defaults() -> Keymap {
     Keymap::parse(&DEFAULTS.parse().unwrap()).unwrap()
 }
 
 pub(super) fn init() {
-    MAP.get_or_init(|| {
-        let Some(path) = file::path().map(|p| p.with_file_name("keymap.toml")) else {
-            return defaults();
-        };
-        load(&path, false).unwrap_or_else(|e| {
-            eprintln!("{}: {e}", path.display());
-            defaults()
-        })
+    let Some(path) = file::path().map(|p| p.with_file_name("keymap.toml")) else {
+        return;
+    };
+    *MAP.write().unwrap() = load(&path, false).unwrap_or_else(|e| {
+        eprintln!("{}: {e}", path.display());
+        defaults()
     });
 }
 
-pub fn get() -> &'static Keymap {
-    MAP.get_or_init(defaults)
+pub fn get() -> RwLockReadGuard<'static, Keymap> {
+    MAP.read().unwrap()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_and_transfer_shortcuts() {
+        let mut edits = defaults();
+        let original = edits.clone();
+        let label = shortcut(ModifiersState::CONTROL, Input::Key(KeyCode::KeyO)).unwrap();
+        assert_eq!(label, "Ctrl+O");
+        assert_eq!(edits.owner(&label), Some(Action::Open));
+        edits.assign(&label, Some(Action::Exit));
+        assert_eq!(edits.primary(Action::Open), "");
+        assert_eq!(edits.owner(&label), Some(Action::Exit));
+        assert!(!edits.same_bindings(&original));
+        edits.assign(&label, Some(Action::Open));
+        assert!(edits.same_bindings(&original));
+        let key = shortcut(ModifiersState::SHIFT, Input::Key(KeyCode::ArrowRight)).unwrap();
+        assert_eq!(key, "Shift+→");
+        assert_eq!(edits.owner(&key), None);
+        edits.assign(&key, Some(Action::Right));
+        assert_eq!(edits.owner(&key), Some(Action::Right));
+        edits.assign(&key, None);
+        assert_eq!(edits.owner(&key), None);
+        assert_eq!(
+            shortcut(ModifiersState::CONTROL, Input::WheelUp).unwrap(),
+            "Ctrl+WheelUp"
+        );
+        assert_eq!(shortcut(ModifiersState::empty(), Input::Key(KeyCode::ShiftLeft)), None);
+    }
 
     #[test]
     fn default_bindings() {

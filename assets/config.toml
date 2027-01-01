@@ -10,7 +10,7 @@ remember_monitor = true
 remember_maximized = true
 
 [view]
-mode = "fit"  # fit / shrink_only / actual
+mode = "fit"  # fit / shrink_only / actual / "200%" through "900%" in 100% steps
 # nearest / bilinear / area / catmull_rom / mitchell / lanczos3
 upscale_filter = "lanczos3"
 downscale_filter = "lanczos3"

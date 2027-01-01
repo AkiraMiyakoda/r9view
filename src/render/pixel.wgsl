@@ -9,6 +9,10 @@ struct Display {
     orientation: vec4i,
     center_size: vec4f,
     projection: vec4f,
+    background: vec3f,
+    tile_size: i32,
+    light: vec4f,
+    dark: vec4f,
 }
 @group(0) @binding(1) var<uniform> display: Display;
 
@@ -29,25 +33,14 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4f(p[i], 0, 1);
 }
 
-override margin_r: f32;
-override margin_g: f32;
-override margin_b: f32;
-override light_r: f32;
-override light_g: f32;
-override light_b: f32;
-override dark_r: f32;
-override dark_g: f32;
-override dark_b: f32;
-override tile_size: i32;
-
 fn margin() -> vec3f {
-    return vec3f(margin_r, margin_g, margin_b);
+    return display.background;
 }
 
 // Composite after filtering, with the checker anchored to the image.
 fn composite(dst: vec2i, color: vec4f) -> vec4f {
-    let tile = dst / tile_size;
-    let bg = select(vec3f(light_r, light_g, light_b), vec3f(dark_r, dark_g, dark_b), (tile.x + tile.y) % 2 == 1);
+    let tile = dst / display.tile_size;
+    let bg = select(display.light.rgb, display.dark.rgb, (tile.x + tile.y) % 2 == 1);
     // Negative filter weights can overshoot the premultiplied RGBA range.
     let alpha = clamp(color.a, 0.0, 1.0);
     let rgb = clamp(color.rgb, vec3f(0.0), vec3f(alpha));

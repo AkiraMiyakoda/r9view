@@ -11,9 +11,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use r9view::Result;
-use resvg::tiny_skia::Pixmap;
-use resvg::tiny_skia::Transform;
-use resvg::usvg::Tree;
 use winit::dpi::PhysicalPosition;
 use winit::window::Icon;
 use winit::window::Window;
@@ -22,6 +19,7 @@ use winit::window::WindowId;
 
 use super::Backend;
 use super::Event;
+use crate::platform::icon_pixels;
 use crate::platform::popup::NativeMenu;
 
 #[derive(Default)]
@@ -102,17 +100,6 @@ impl Backend for X11 {
     fn shutdown(&mut self) {
         self.drag = None;
     }
-}
-
-fn icon_pixels() -> Result<Pixmap> {
-    const SIDE: u32 = 128;
-    let svg = include_bytes!("../../../../assets/icon.svg");
-    let tree = Tree::from_data(svg, &Default::default(), &Default::default())?;
-    let mut pixels = Pixmap::new(SIDE, SIDE).ok_or("invalid icon size")?;
-    let scale = SIDE as f32 / tree.size().width();
-    let transform = Transform::from_scale(scale, scale);
-    resvg::render(&tree, transform, &mut pixels.as_mut());
-    Ok(pixels)
 }
 
 fn window_icon() -> Result<Icon> {

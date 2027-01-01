@@ -17,6 +17,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use r9view::Result;
+use resvg::tiny_skia::Pixmap;
+use resvg::tiny_skia::Transform;
+use resvg::usvg::Tree;
 use winit::dpi::PhysicalPosition;
 use winit::window::Window;
 use winit::window::WindowAttributes;
@@ -29,6 +32,17 @@ pub(crate) use self::linux::Options;
 #[cfg(target_os = "linux")]
 pub(crate) use self::linux::connect;
 use self::popup::NativeMenu;
+
+pub(crate) fn icon_pixels() -> Result<Pixmap> {
+    const SIDE: u32 = 128;
+    let svg = include_bytes!("../../assets/icon.svg");
+    let tree = Tree::from_data(svg, &Default::default(), &Default::default())?;
+    let mut pixels = Pixmap::new(SIDE, SIDE).ok_or("invalid icon size")?;
+    let scale = SIDE as f32 / tree.size().width();
+    let transform = Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixels.as_mut());
+    Ok(pixels)
+}
 
 pub(crate) enum DesktopEvent {
     Appearance(winit::window::Theme),

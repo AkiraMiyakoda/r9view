@@ -84,7 +84,8 @@ impl Info {
 
 pub const HEIGHT: u32 = 24;
 pub fn open_hint() -> String {
-    let shortcut = crate::config::keymap::get().primary(crate::config::keymap::Action::Open);
+    let map = crate::config::keymap::get();
+    let shortcut = map.primary(crate::config::keymap::Action::Open);
     if shortcut.is_empty() {
         fl!(LOADER, "status-drop")
     } else {

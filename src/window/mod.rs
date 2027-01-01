@@ -4,6 +4,7 @@
 // https://opensource.org/licenses/MIT
 
 //! Window state, input, presentation and redraw scheduling.
+pub(crate) mod settings;
 mod state;
 mod toast;
 
@@ -51,6 +52,7 @@ use crate::platform::popup::Input;
 use crate::platform::popup::NativeMenu;
 
 pub(crate) enum Command {
+    Settings(usize),
     Open,
     Copy(Arc<image::RgbaImage>, r9view::render::Orientation),
     ShowInFolder,
@@ -92,6 +94,7 @@ pub(crate) struct View {
     mode: ViewMode,
     last_fit: ViewMode,
     window: Arc<Window>,
+    instance: wgpu::Instance,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     gpu: Gpu,
@@ -118,10 +121,12 @@ impl View {
     }
 
     pub(crate) async fn empty(window: InitialWindow) -> Result<Self> {
-        // The opaque pixel matches the clear color in both Fit and Actual modes.
-        let [r, g, b] = r9view::config::get().view.background_color;
-        let blank = image::RgbaImage::from_pixel(1, 1, image::Rgba([r, g, b, 255]));
-        Self::new(window, None, Arc::new(blank), None, None).await
+        // The empty window follows live background changes.
+
+        let blank = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]));
+        let mut view = Self::new(window, None, Arc::new(blank), None, None).await?;
+        view.renderer.checkerboard.enabled = false;
+        Ok(view)
     }
 
     pub(crate) async fn new(
@@ -174,6 +179,7 @@ impl View {
                 _ => ViewMode::Fit,
             },
             window,
+            instance,
             surface,
             config,
             gpu,
@@ -239,6 +245,10 @@ impl View {
         self.renderer.reset_fonts();
         self.last = None;
         self.window.request_redraw();
+    }
+
+    pub(crate) fn renderer_theme(&self) -> Theme {
+        self.renderer.theme
     }
 
     pub(crate) fn set_theme(&mut self, theme: Theme) {
@@ -547,7 +557,8 @@ impl View {
         self.window.request_redraw();
         match action {
             Action::Open => return Some(Command::Open),
-            Action::GeneralSettings | Action::KeyBindings => return None,
+            Action::GeneralSettings => return Some(Command::Settings(0)),
+            Action::KeyBindings => return Some(Command::Settings(3)),
             Action::Copy => {
                 return self
                     .info
@@ -765,7 +776,6 @@ impl View {
 
     pub(crate) fn input(&mut self, event: WindowEvent, backend: &mut dyn Backend) -> Option<Command> {
         match event {
-            WindowEvent::ThemeChanged(theme) => self.set_theme(theme),
             WindowEvent::CursorMoved { position, .. } => {
                 let pos = (position.x, position.y);
                 self.cursor = Some(pos);

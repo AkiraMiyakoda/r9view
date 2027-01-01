@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use egui::FontDefinitions;
 use egui::FontFamily;
 
-use super::paint;
+pub use super::paint::bold;
 use crate::i18n::Catalogs;
 
 const BASE: f32 = 14.;
@@ -18,6 +18,7 @@ const BASE: f32 = 14.;
 pub struct Fonts {
     definitions: FontDefinitions,
     scale: f32,
+    desktop_px: f32,
 }
 
 thread_local! {
@@ -25,7 +26,10 @@ thread_local! {
 }
 
 fn resolve_scale(default_px: f32) -> f32 {
-    let size = crate::config::get().general.font_size;
+    scale_for_size(crate::config::get().general.font_size, default_px)
+}
+
+fn scale_for_size(size: Option<f32>, default_px: f32) -> f32 {
     let logical_px = size.map_or(default_px, |pt| pt * 96. / 72.);
     (logical_px / BASE).clamp(0.6, 3.)
 }
@@ -49,7 +53,7 @@ impl Fonts {
             }
         }
         let defaults = definitions.families[&FontFamily::Proportional].clone();
-        for (weight, dest) in [("regular", FontFamily::Proportional), ("bold", paint::bold())] {
+        for (weight, dest) in [("regular", FontFamily::Proportional), ("bold", bold())] {
             let mut names = crate::system::resolve_fonts(&mut definitions, family, weight, chars.clone());
             names.extend(defaults.iter().cloned());
             definitions.families.insert(dest, names);
@@ -57,6 +61,7 @@ impl Fonts {
         Self {
             definitions,
             scale: resolve_scale(logical_px),
+            desktop_px: logical_px,
         }
     }
 
@@ -65,12 +70,16 @@ impl Fonts {
     }
 }
 
-pub(crate) fn scale() -> f32 {
+pub fn scale() -> f32 {
     // Layout can run before egui first requests the font definitions.
     CURRENT.with_borrow(|fonts| fonts.as_ref().map_or_else(|| resolve_scale(BASE), |fonts| fonts.scale))
 }
 
-pub(crate) fn definitions() -> FontDefinitions {
+pub fn settings_scale(size: Option<f32>) -> f32 {
+    CURRENT.with_borrow(|fonts| scale_for_size(size, fonts.as_ref().map_or(BASE, |fonts| fonts.desktop_px)))
+}
+
+pub fn definitions() -> FontDefinitions {
     CURRENT.with_borrow_mut(|fonts| {
         fonts
             .get_or_insert_with(|| Fonts::load("sans-serif", BASE))
@@ -91,6 +100,7 @@ mod tests {
         Fonts {
             definitions: FontDefinitions::default(),
             scale: 1.5,
+            desktop_px: 21.,
         }
         .install();
         let mut menu = Menu::popup(2.);
@@ -112,9 +122,21 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_fonts(fonts.definitions);
         let _ = ctx.run(Default::default(), |ctx| {
-            for family in [FontFamily::Proportional, paint::bold()] {
-                let id = egui::FontId::new(16., family);
-                assert!(ctx.fonts(|f| f.has_glyphs(&id, "Open 画像をコピーしました")));
+            for family in [FontFamily::Proportional, bold()] {
+                for size in [16., 22., 36.] {
+                    let id = egui::FontId::new(size, family.clone());
+                    let text = "保存後に r9view を再起動";
+                    let galley = ctx.fonts(|f| {
+                        assert!(f.has_glyphs(&id, text));
+                        f.layout_no_wrap(text.into(), id, egui::Color32::BLACK)
+                    });
+                    let glyphs = &galley.rows[0].glyphs;
+                    let baseline = glyphs[0].pos.y;
+                    for glyph in glyphs {
+                        // Allow for rounding to physical pixels.
+                        assert!((glyph.pos.y - baseline).abs() <= 1., "{family:?} {size} {}", glyph.chr);
+                    }
+                }
             }
         });
     }

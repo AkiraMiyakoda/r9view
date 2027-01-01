@@ -117,6 +117,28 @@ impl Submenu {
     }
 }
 
+pub fn zoom_options() -> impl Iterator<Item = (ViewMode, String)> {
+    (0..Submenu::Zoom.count()).map(|i| {
+        let mode = zoom_mode(i);
+        // The combo box has no section heading to explain the two fit modes.
+        let label = match mode {
+            ViewMode::Fit => fl!(LOADER, "settings-zoom-fit-both"),
+            ViewMode::ShrinkOnly => fl!(LOADER, "settings-zoom-fit-shrink"),
+            _ => zoom_label(mode),
+        };
+        (mode, label)
+    })
+}
+
+fn zoom_label(mode: ViewMode) -> String {
+    match mode {
+        ViewMode::Fit => fl!(LOADER, "menu-fit-both"),
+        ViewMode::ShrinkOnly => fl!(LOADER, "menu-fit-shrink"),
+        ViewMode::Actual => format!("{} (100%)", fl!(LOADER, "menu-actual")),
+        ViewMode::Zoom(factor) => format!("{factor}00%"),
+    }
+}
+
 fn zoom_mode(i: usize) -> ViewMode {
     if let Some(mode) = FIT_MODES.get(i) {
         *mode
@@ -640,13 +662,9 @@ impl Frame {
         if submenu == Some(Submenu::Zoom) {
             for i in 0..Submenu::Zoom.count() {
                 let mode = zoom_mode(i);
-                let label = match mode {
-                    ViewMode::Fit => fl!(LOADER, "menu-fit-both"),
-                    ViewMode::ShrinkOnly => fl!(LOADER, "menu-fit-shrink"),
-                    ViewMode::Actual => format!("{} (100%)", fl!(LOADER, "menu-actual")),
-                    ViewMode::Zoom(factor) => format!("{factor}00%"),
-                };
-                let shortcut = keymap::get().primary(keymap::Action::Mode(mode));
+                let label = zoom_label(mode);
+                let map = keymap::get();
+                let shortcut = map.primary(keymap::Action::Mode(mode));
                 let mut item = row(i);
                 item.spacing_mut().interact_size.x = 0.;
                 item.add(egui::RadioButton::new(self.mode == mode, label));

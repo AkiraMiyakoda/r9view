@@ -111,7 +111,11 @@ Animations export as a single frame and SVGs as raster images at their intrinsic
 
 ## Configuration
 
-On first launch, r9view creates [config.toml](assets/config.toml) and [keymap.toml](assets/keymap.toml) in `$XDG_CONFIG_HOME/r9view/`, normally `~/.config/r9view/`. Edit these files and restart r9view to apply changes. The **General…** and **Key Bindings…** dialogs are not yet implemented.
+On first launch, r9view creates [config.toml](assets/config.toml) and [keymap.toml](assets/keymap.toml) in `$XDG_CONFIG_HOME/r9view/`, normally `~/.config/r9view/`. Right-click and choose **General…** or **Key Bindings…** to open the settings window. Switch pages in the sidebar. **Reset this page** restores the defaults for the current page. Choose **Apply** to save changes and keep the window open, or **Save** to save and close. **Cancel** discards changes made since the last save.
+
+**Display** previews filters, background color, and the transparency checkerboard while you adjust them. Filters selected from the context menu or with **N** last only for the current session. The settings window shows the saved defaults, so saving an unrelated change preserves those defaults.
+
+In **Key Bindings**, search for an action, click **+**, then press a key combination or turn the mouse wheel. If another action uses the shortcut, you can move it. Click **×** to remove a binding. Saved shortcuts take effect immediately. Restart r9view to apply other settings or changes made directly to the files.
 
 r9view stores window state separately in `$XDG_STATE_HOME/r9view/window.toml`, normally `~/.local/state/r9view/window.toml`.
 
@@ -142,6 +146,8 @@ Run the checks from the repository root:
 cargo check --locked --all-targets
 cargo test --locked
 ```
+
+The settings tests simulate clicks, key presses, and scrolling in egui without a display server or GPU. They use a temporary directory for saved settings. To run just these tests, use `cargo test --locked --bin r9view window::settings::`.
 
 See [Translating r9view](TRANSLATING.md) to add another language.
 
