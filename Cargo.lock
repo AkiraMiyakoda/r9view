@@ -2801,6 +2801,8 @@ dependencies = [
  "wgpu",
  "winit",
  "x11rb",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

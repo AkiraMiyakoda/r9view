@@ -61,6 +61,7 @@ macro_rules! still {
 }
 
 still!(jpeg, "chart.jpg", "JPEG", false, 3);
+still!(progressive_jpeg, "progressive.jpg", "JPEG", false, 3);
 still!(png, "chart.png", "PNG", true, 0);
 still!(gif, "chart.gif", "GIF", false, 0);
 still!(webp, "chart.webp", "WebP", true, 0);
@@ -286,6 +287,8 @@ fn corrupt_jpeg() {
 fn still_files_use_the_open_handle_and_match_byte_snapshots() -> Result<()> {
     for fixture in [
         "decode/chart.bmp",
+        "oriented.jpg",
+        "decode/progressive.jpg",
         "formats/multipage.tiff",
         "formats/multi.ico",
         "formats/oriented.png",
