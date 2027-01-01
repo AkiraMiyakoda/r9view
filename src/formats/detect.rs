@@ -16,7 +16,9 @@ use image::ImageFormat;
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
+use super::Encoded;
 use super::Format;
+use super::svg;
 use crate::Result;
 use crate::i18n::LOADER;
 use crate::media::input::Input;
@@ -27,20 +29,26 @@ const PREFIX_LIMIT: usize = 64 * 1024;
 const HEADER: usize = 16;
 
 /// Probe before choosing whether to retain the open file or take a byte snapshot.
-pub(crate) fn read_image(path: &Path) -> Result<(Input, Format)> {
+pub(crate) fn read_image(path: &Path) -> Result<Encoded> {
     let mut file = File::open(path)?;
     let meta = file.metadata()?;
     let mut bytes = Vec::with_capacity(HEADER);
     let format = probe(&mut file, &mut bytes)?;
-    if format != Format::Svg && meta.is_file() && meta.len() != 0 {
+    let known_size = meta.is_file() && meta.len() != 0;
+    if format == Format::Svg {
+        svg::read_document(file, &mut bytes, known_size.then_some(meta.len()))?;
+        return Ok(Encoded::Svg(bytes));
+    }
+
+    if known_size {
         let input = Input::file(file, &meta)?;
         input.check()?;
-        return Ok((input, format));
+        return Ok(Encoded::Raster(input, format));
     }
 
     file.read_to_end(&mut bytes)?;
     let format = detect(&bytes).ok_or_else(|| fl!(LOADER, "error-unsupported"))?;
-    Ok((Input::Memory(bytes.into()), format))
+    Ok(Encoded::snapshot(bytes, format))
 }
 
 fn probe(input: &mut (impl Read + Seek), bytes: &mut Vec<u8>) -> Result<Format> {

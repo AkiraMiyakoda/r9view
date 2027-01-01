@@ -38,13 +38,6 @@ impl Input {
         })
     }
 
-    pub fn buffered(&self) -> crate::Result<&[u8]> {
-        match self {
-            Self::Memory(bytes) => Ok(bytes),
-            Self::File { .. } => Err("expected buffered image".into()),
-        }
-    }
-
     pub fn len(&self) -> u64 {
         match self {
             Self::Memory(bytes) => bytes.len() as u64,

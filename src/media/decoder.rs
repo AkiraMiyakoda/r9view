@@ -139,9 +139,9 @@ fn timed<T, E>(path: &Path, source: &str, stage: &str, operation: impl FnOnce() 
 }
 
 fn read(path: &Path, source: &str) -> crate::Result<(Prepared, Info)> {
-    let (input, format) = timed(path, source, "read", || formats::read_image(path))?;
-    let len = usize::try_from(input.len())?;
-    let image = timed(path, source, "decode", || formats::prepare(input, format))?;
+    let input = timed(path, source, "read", || formats::read_image(path))?;
+    let (format, len) = input.info()?;
+    let image = timed(path, source, "decode", || formats::prepare(input))?;
     let animated = matches!(&image, Prepared::Raster(media) if media.animation.is_some());
     Ok((image, Info::new(format, path, animated, len)))
 }

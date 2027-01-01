@@ -28,7 +28,6 @@ use image::metadata::Orientation;
 pub(crate) use svg::Svg;
 
 use crate::Result;
-use crate::animation::Bytes;
 use crate::animation::Media;
 use crate::animation::Stream;
 use crate::animation::check_frame_size;
@@ -93,15 +92,36 @@ pub fn extensions() -> impl Iterator<Item = &'static str> {
         .flat_map(|f| f.extensions().iter().copied())
 }
 
-pub(crate) fn decode(bytes: Bytes, render_svg: impl FnOnce(Svg) -> Result<Media>) -> Result<(Media, Format)> {
-    let format = detect(&bytes).ok_or_else(|| fl!(LOADER, "error-unsupported"))?;
-    Ok((decode_input(Input::Memory(bytes), format, render_svg)?, format))
+// SVG needs one contiguous document only until parsing completes.
+// Raster decoders can share an open file or an immutable snapshot.
+pub(crate) enum Encoded {
+    Svg(Vec<u8>),
+    Raster(Input, Format),
 }
 
-pub(crate) fn decode_input(
-    input: Input, format: Format, render_svg: impl FnOnce(Svg) -> Result<Media>,
-) -> Result<Media> {
-    Ok(match prepare(input, format)? {
+impl Encoded {
+    fn snapshot(bytes: Vec<u8>, format: Format) -> Self {
+        match format {
+            Format::Svg => Self::Svg(bytes),
+            _ => Self::Raster(Input::Memory(bytes.into()), format),
+        }
+    }
+
+    pub(crate) fn info(&self) -> Result<(Format, usize)> {
+        Ok(match self {
+            Self::Svg(bytes) => (Format::Svg, bytes.len()),
+            Self::Raster(input, format) => (*format, input.len().try_into()?),
+        })
+    }
+}
+
+pub(crate) fn decode(bytes: Vec<u8>, render_svg: impl FnOnce(Svg) -> Result<Media>) -> Result<(Media, Format)> {
+    let format = detect(&bytes).ok_or_else(|| fl!(LOADER, "error-unsupported"))?;
+    Ok((decode_input(Encoded::snapshot(bytes, format), render_svg)?, format))
+}
+
+pub(crate) fn decode_input(input: Encoded, render_svg: impl FnOnce(Svg) -> Result<Media>) -> Result<Media> {
+    Ok(match prepare(input)? {
         Prepared::Raster(media) => media,
         Prepared::Svg(svg) => render_svg(svg)?,
     })
@@ -113,7 +133,11 @@ pub(crate) enum Prepared {
     Svg(Svg),
 }
 
-pub(crate) fn prepare(input: Input, format: Format) -> Result<Prepared> {
+pub(crate) fn prepare(encoded: Encoded) -> Result<Prepared> {
+    let (input, format) = match encoded {
+        Encoded::Svg(bytes) => return Ok(Prepared::Svg(Svg::parse(&bytes)?)),
+        Encoded::Raster(input, format) => (input, format),
+    };
     let raster = |kind| still(ImageReader::with_format(input.reader(), kind).into_decoder()?);
     let pixels = match format {
         Format::Jxl => jxl::decode(input.clone()),
@@ -126,7 +150,7 @@ pub(crate) fn prepare(input: Input, format: Format) -> Result<Prepared> {
         Format::Tiff => raster(ImageFormat::Tiff),
         Format::Bmp => raster(ImageFormat::Bmp),
         Format::Ico => ico::decode(&input),
-        Format::Svg => return Ok(Prepared::Svg(Svg::parse(input.buffered()?)?)),
+        Format::Svg => unreachable!("SVG uses its own document buffer"),
     };
     input.check()?;
     Ok(Prepared::Raster(pixels?))
@@ -228,7 +252,7 @@ mod tests {
         encoder.set_depth(png::BitDepth::Eight);
         // No pixel data: the size error must precede decoding.
         encoder.write_header()?.write_chunk(png::chunk::IDAT, &[])?;
-        let err = decode(bytes.into(), Svg::intrinsic).err().expect("oversized PNG");
+        let err = decode(bytes, Svg::intrinsic).err().expect("oversized PNG");
         assert!(
             err.to_string().contains("RGBA8 frame 16384x16384 exceeds 512 MiB"),
             "{err}"
@@ -242,7 +266,7 @@ mod tests {
         let width = bytes.windows(4).position(|b| b == b"ispe").unwrap() + 8;
         bytes[width..width + 4].copy_from_slice(&16384u32.to_be_bytes());
         bytes[width + 4..width + 8].copy_from_slice(&8193u32.to_be_bytes());
-        let err = decode(bytes.into(), Svg::intrinsic).err().expect("oversized HEIF");
+        let err = decode(bytes, Svg::intrinsic).err().expect("oversized HEIF");
         assert!(
             err.to_string().contains("RGBA8 frame 16384x8193 exceeds 512 MiB"),
             "{err}"

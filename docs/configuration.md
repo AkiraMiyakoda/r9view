@@ -102,6 +102,7 @@ Both [filter settings](rendering.md#raster-filters-and-compositing) accept `"nea
 | `memory.animation_cache_mib` | `512` | Decoded loop budget. Zero forces streaming. |
 | `memory.max_frame_mib` | `512` | Maximum RGBA8 canvas size, at least 1 MiB. |
 | `memory.jxl_decoder_mib` | `1024` | JPEG XL decoder allocation tracker limit, at least 1 MiB. |
+| `memory.max_svg_mib` | `64` | Maximum SVG source size including embedded data, at least 1 MiB. Documents exactly at the limit are accepted. |
 
 See [prefetch and history](media.md#prefetch-and-history) for accounting and eviction order.
 
