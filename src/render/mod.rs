@@ -560,18 +560,23 @@ impl Renderer {
         let filter = self
             .active_scale(content, mode)
             .map(|scale| self.scale_filters.get(scale));
-        let text = info.text(self.dimensions, content, mode, filter);
-        self.set_status_text(surface, scale, text);
+        self.set_status_fields(surface, scale, info.fields(self.dimensions, content, mode, filter));
     }
 
-    pub fn set_status_text(&mut self, surface: (u32, u32), scale: f64, text: impl Into<String>) {
+    pub fn set_status_text(&mut self, surface: (u32, u32), scale: f64, text: impl AsRef<str>) {
+        // Loading lines end with a filename that may itself contain " | ".
+        let fields = text.as_ref().splitn(3, " | ").map(str::to_owned).collect();
+        self.set_status_fields(surface, scale, fields);
+    }
+
+    fn set_status_fields(&mut self, surface: (u32, u32), scale: f64, fields: Vec<String>) {
         let (w, y) = crate::status::content(surface, scale);
         self.scale = scale as f32;
-        self.status = (w > 0 && y < surface.1).then(|| Status {
+        self.status = (w > 0 && y < surface.1).then_some(Status {
             surface,
             y,
             scale: self.scale,
-            text: text.into(),
+            fields,
         });
     }
 

@@ -14,6 +14,7 @@ pub(crate) struct Palette {
     pub check: Color32,
     pub status: Color32,
     pub status_text: Color32,
+    pub status_separator: Color32,
 }
 
 pub(crate) fn palette(theme: Theme) -> Palette {
@@ -23,12 +24,14 @@ pub(crate) fn palette(theme: Theme) -> Palette {
             check: Color32::from_rgb(112, 204, 255),
             status: Color32::from_rgb(26, 28, 36),
             status_text: Color32::from_rgb(224, 230, 242),
+            status_separator: Color32::from_rgb(58, 65, 80),
         },
         Theme::Light => Palette {
             muted: Color32::from_rgb(69, 84, 105),
             check: Color32::from_rgb(0, 91, 175),
             status: Color32::from_rgb(237, 240, 245),
             status_text: Color32::from_rgb(36, 45, 60),
+            status_separator: Color32::from_rgb(204, 211, 222),
         },
     }
 }
