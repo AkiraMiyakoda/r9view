@@ -73,6 +73,28 @@ impl Load {
     }
 }
 
+// Accumulate moves from the most recent target, even before its worker
+// starts. A boundary leaves the pending decode and its retry policy intact.
+fn step_navigation(
+    folder: &Folder, current: &Path, direction: Direction, pending: &mut Option<(Source, Load)>,
+    target: &mut Option<(PathBuf, Load)>, retired: &mut RetiredDecoders,
+) {
+    let origin = match pending {
+        Some((source, Load::Navigate { .. })) => source.path.as_path(),
+        Some(_) => return,
+        None => target.as_ref().map_or(current, |(path, _)| path.as_path()),
+    };
+    let Some((path, load)) = Load::navigate(folder, origin, direction) else {
+        return;
+    };
+
+    if let Some((source, _)) = pending.take() {
+        retired.retire(source.decoder);
+    }
+
+    *target = (path != current).then_some((path, load));
+}
+
 enum Message {
     Desktop(DesktopEvent),
     Image(u64, Decoded),
@@ -111,6 +133,7 @@ struct App {
     prefetch: Prefetch,
     folder_scans: FolderScans,
     queued_navigation: Option<Direction>,
+    navigation_target: Option<(PathBuf, Load)>,
     retired: RetiredDecoders,
     pending: Option<(Source, Load)>,
     folder: Option<Folder>,
@@ -156,14 +179,21 @@ impl App {
         }
     }
 
-    fn source_changed(&mut self) {
+    fn update_navigation(&mut self) {
         let Some(source) = &self.current else { return };
         if let Some(view) = &mut self.view {
             let position = self.folder.as_ref().and_then(|folder| folder.position(&source.path));
+            // Keep the status position on the displayed image. Menu actions
+            // follow the same candidate as keyboard and wheel navigation.
+            let origin = match (&self.navigation_target, &self.pending) {
+                (Some((path, _)), _) => path,
+                (_, Some((pending, Load::Navigate { .. }))) => &pending.path,
+                _ => &source.path,
+            };
             let available = |direction| {
                 self.folder
                     .as_ref()
-                    .is_none_or(|folder| folder.adjacent(&source.path, direction).is_some())
+                    .is_none_or(|folder| folder.adjacent(origin, direction).is_some())
             };
             view.set_navigation(
                 position,
@@ -173,6 +203,11 @@ impl App {
                 },
             );
         }
+    }
+
+    fn source_changed(&mut self) {
+        self.update_navigation();
+        let Some(source) = &self.current else { return };
         self.prefetch
             .plan(self.folder.as_ref(), &source.path, &mut self.retired);
         if self.folder.is_none() {
@@ -193,7 +228,11 @@ impl App {
     }
 
     fn busy(&self) -> bool {
-        self.choosing || self.pending.is_some() || self.scan.is_some() || self.queued_navigation.is_some()
+        self.choosing
+            || self.pending.is_some()
+            || self.scan.is_some()
+            || self.queued_navigation.is_some()
+            || self.navigation_target.is_some()
     }
 
     fn load(&mut self, path: PathBuf, load: Load) {
@@ -216,7 +255,7 @@ impl App {
     }
 
     fn navigate(&mut self, direction: Direction) {
-        if self.busy() {
+        if self.choosing || self.scan.is_some() || self.queued_navigation.is_some() {
             return;
         }
 
@@ -224,11 +263,22 @@ impl App {
         if let Some(folder) = &self.folder
             && !self.folder_scans.pending(current.id)
         {
-            if let Some((path, load)) = Load::navigate(folder, &current.path, direction) {
-                self.load(path, load);
-            }
+            step_navigation(
+                folder,
+                &current.path,
+                direction,
+                &mut self.pending,
+                &mut self.navigation_target,
+                &mut self.retired,
+            );
+            self.update_navigation();
             return;
         }
+
+        if self.pending.is_some() {
+            return;
+        }
+
         self.queued_navigation = Some(direction);
         self.scan_folder();
     }
@@ -321,6 +371,7 @@ impl App {
     }
 
     fn open_error(&mut self, message: String) {
+        self.update_navigation();
         self.show_error(fl!(LOADER, "error-open", reason = message));
     }
 
@@ -399,11 +450,15 @@ impl ApplicationHandler<Message> for App {
         self.initial_window = None;
         self.finish_scan();
         self.folder_scans.shutdown();
-        self.prefetch = Prefetch::default();
-        self.pending = None;
-        if let Some(current) = &mut self.current {
-            current.decoder.shutdown();
+        if let Some((pending, _)) = self.pending.take() {
+            self.retired.retire(pending.decoder);
         }
+
+        if let Some(current) = self.current.take() {
+            self.retired.retire(current.decoder);
+        }
+
+        self.prefetch = Prefetch::default();
         self.retired.shutdown();
         eprintln!("shutdown: decoder stopped");
         if let Some(view) = self.view.take() {
@@ -550,9 +605,13 @@ impl ApplicationHandler<Message> for App {
                 }
                 Err(e) => {
                     self.retired.retire(pending.decoder);
-                    if let Some(path) = load.retry(&pending.path, self.folder.as_ref()) {
+                    if let Some(path) = load.retry(&pending.path, self.folder.as_ref())
+                        && !(matches!(load, Load::Navigate { .. })
+                            && self.current.as_ref().is_some_and(|s| s.path == path))
+                    {
                         eprintln!("Skipping image: {}: {e}", pending.path.display());
                         self.load(path, load);
+                        self.update_navigation();
                     } else {
                         self.open_error(e.to_string());
                     }
@@ -725,7 +784,14 @@ impl ApplicationHandler<Message> for App {
             self.command(events, command);
         }
 
-        if !self.busy() {
+        let retiring = self.retired.reap();
+        if self.retired.can_navigate()
+            && let Some((path, load)) = self.navigation_target.take()
+        {
+            self.load(path, load);
+        }
+
+        if !retiring && !self.busy() {
             self.prefetch.start(|path| {
                 let id = self.next_id;
                 self.next_id += 1;
@@ -743,9 +809,10 @@ impl ApplicationHandler<Message> for App {
             view.update_cursor(self.backend.drag_cursor());
         }
         let popup = self.view.as_ref().is_some_and(View::has_popup);
-        let retiring = self.retired.reap();
         let mut flow = self.view.as_ref().map_or(ControlFlow::Wait, View::control_flow);
-        let interval = if popup {
+        let interval = if self.navigation_target.is_some() {
+            Some(Duration::from_millis(5))
+        } else if popup {
             Some(Duration::from_millis(16))
         } else {
             self.backend
@@ -788,6 +855,7 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
         prefetch: Prefetch::default(),
         folder_scans: FolderScans::default(),
         queued_navigation: None,
+        navigation_target: None,
         retired: RetiredDecoders::default(),
         pending: None,
         folder,
@@ -831,6 +899,54 @@ mod tests {
             Some("tests/fixtures/checker.png".into())
         );
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rapid_navigation_tracks_the_candidate_and_preserves_boundaries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let [first, second, third, last] = ["1.png", "2.png", "3.png", "4.png"].map(|n| dir.path().join(n));
+        for path in [&first, &second, &third, &last] {
+            std::fs::copy("tests/fixtures/checker.png", path)?;
+        }
+
+        let order = r9view::config::Navigation {
+            wrap: false,
+            ..Default::default()
+        };
+        let folder = Folder::read_with(dir.path(), &order)?;
+        let mut retired = RetiredDecoders::default();
+        let mut target = None;
+        let (path, load) = Load::navigate(&folder, &first, Direction::Next).unwrap();
+        let decoder = Decoder::prefetch(path.clone(), |_| true, |_| true)?;
+        let mut pending = Some((Source { id: 5, path, decoder }, load));
+        for (direction, expected) in [
+            (Direction::Next, Some(&third)),
+            (Direction::Next, Some(&last)),
+            (Direction::Next, Some(&last)),
+            (Direction::Previous, Some(&third)),
+            (Direction::Previous, Some(&second)),
+            (Direction::Previous, None),
+            (Direction::Previous, None),
+        ] {
+            step_navigation(&folder, &first, direction, &mut pending, &mut target, &mut retired);
+            assert!(pending.is_none());
+            assert_eq!(target.as_ref().map(|(p, _)| p), expected);
+        }
+
+        let (path, load) = Load::navigate(&folder, &third, Direction::Next).unwrap();
+        let decoder = Decoder::prefetch(path.clone(), |_| true, |_| true)?;
+        pending = Some((Source { id: 6, path, decoder }, load));
+        step_navigation(
+            &folder,
+            &third,
+            Direction::Next,
+            &mut pending,
+            &mut target,
+            &mut retired,
+        );
+        assert_eq!(pending.as_ref().unwrap().0.id, 6);
+        assert!(target.is_none());
         Ok(())
     }
 

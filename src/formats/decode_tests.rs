@@ -285,6 +285,29 @@ fn corrupt_jpeg() {
 }
 
 #[test]
+fn cancellation_follows_open_cursors_but_not_a_new_load() -> Result<()> {
+    use std::io::Read;
+
+    use crate::media::input::Cancel;
+
+    let path = std::path::Path::new("tests/fixtures/checker.png");
+    let stop = Cancel::default();
+    let Encoded::Raster(input, _) = read_image(path, &stop)? else {
+        panic!("expected raster");
+    };
+    let mut cursor = input.cursor();
+    let mut bytes = [0; 16];
+    cursor.read_exact(&mut bytes)?;
+    stop.stop();
+    let error = cursor.read_exact(&mut bytes).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Other);
+    assert!(input.cursor().read(&mut bytes).is_err());
+    assert!(read_image(path, &stop).is_err());
+    assert!(crate::load(path).is_ok());
+    Ok(())
+}
+
+#[test]
 fn still_files_use_the_open_handle_and_match_byte_snapshots() -> Result<()> {
     for fixture in [
         "decode/chart.bmp",
@@ -303,7 +326,7 @@ fn still_files_use_the_open_handle_and_match_byte_snapshots() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let copy = dir.path().join("unknown.bin");
         std::fs::write(&copy, data)?;
-        let input = read_image(&copy)?;
+        let input = read_image(&copy, &Default::default())?;
         assert!(matches!(input, Encoded::Raster(Input::File { .. }, _)), "{fixture}");
         std::fs::remove_file(&copy)?;
         let media = decode_input(input, Svg::intrinsic)?;

@@ -29,7 +29,7 @@ pub fn load_media(path: impl AsRef<Path>) -> Result<Media> {
 
 pub fn load_with_info(path: impl AsRef<Path>) -> Result<(Media, status::Info)> {
     let path = path.as_ref();
-    let input = formats::read_image(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let input = formats::read_image(path, &Default::default()).map_err(|e| format!("{}: {e}", path.display()))?;
     let (format, len) = input.info()?;
     let media =
         formats::decode_input(input, formats::Svg::intrinsic).map_err(|e| format!("{}: {e}", path.display()))?;

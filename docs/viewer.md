@@ -31,7 +31,9 @@ The viewer requires a working display connection, a compatible wgpu adapter and 
 4. Direct file opens start a fresh scan of the containing directory. A successful directory drop installs that directory's snapshot. Previous and Next reuse the current snapshot.
 5. The application updates the position, available navigation buttons and [prefetch plan](media.md#prefetch-and-history). Late results from an obsolete source cannot replace the current frame.
 
-While a chooser or save is active, a replacement is pending, a dropped path is being resolved or a navigation direction is queued, the viewer ignores additional Open, Save As, navigation, drop and outgoing file-drag requests. If navigation needs an outstanding directory scan, it queues one direction and tries it when the scan completes. A failed scan requested for navigation produces an error notification.
+During Previous or Next navigation, each further move starts from the latest requested candidate. A valid move cancels the superseded decode and retains only the latest destination. At a non-wrapping boundary the pending request continues. Moving back to the displayed file keeps its current view and playback without reloading. Menu availability follows the candidate while the title and position still describe the displayed image.
+
+The viewer ignores additional Open, Save As, drop and outgoing file-drag requests while busy. It also ignores navigation during a chooser, save, direct replacement, directory drop or queued directory scan. If navigation needs an outstanding directory scan, it queues one direction and tries it when the scan completes. A failed scan requested for navigation produces an error notification.
 
 ## Directory snapshot
 

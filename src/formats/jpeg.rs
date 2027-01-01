@@ -27,10 +27,17 @@ const BUFFER_SIZE: usize = 64 * 1024;
 
 struct Decoder<'a> {
     source: &'a mut dyn Read,
+    cancelled: &'a dyn Fn() -> bool,
     buffer: Vec<u8>,
     pixels: Option<RgbaImage>,
     orientation: Orientation,
     error: Option<Box<dyn std::error::Error>>,
+}
+
+unsafe extern "C" fn cancelled(user: *mut c_void) -> i32 {
+    // SAFETY: the bridge calls synchronously between reads and allocations.
+    let decoder = unsafe { &*user.cast::<Decoder<'_>>() };
+    (decoder.cancelled)().into()
 }
 
 unsafe extern "C" fn read(user: *mut c_void, bytes: *mut *const u8) -> usize {
@@ -63,6 +70,10 @@ unsafe extern "C" fn allocate(
         decoder.orientation = exif_orientation(data).unwrap_or(Orientation::NoTransforms);
     }
 
+    if (decoder.cancelled)() {
+        return ptr::null_mut();
+    }
+
     match allocate_frame(w, h, grayscale != 0) {
         Ok(image) => decoder.pixels.insert(image).as_mut_ptr(),
         Err(e) => {
@@ -80,9 +91,10 @@ fn allocate_frame(w: u32, h: u32, grayscale: bool) -> Result<RgbaImage> {
     Ok(RgbaImage::new(w, h))
 }
 
-pub(super) fn decode(mut source: impl Read) -> Result<Media> {
+pub(super) fn decode(mut source: impl Read, stop: impl Fn() -> bool) -> Result<Media> {
     let mut decoder = Decoder {
         source: &mut source,
+        cancelled: &stop,
         buffer: vec![0; BUFFER_SIZE],
         pixels: None,
         orientation: Orientation::NoTransforms,
@@ -90,13 +102,19 @@ pub(super) fn decode(mut source: impl Read) -> Result<Media> {
     };
     let mut request = ffi::r9_jpeg {
         user: ptr::from_mut(&mut decoder).cast(),
+        cancelled: Some(cancelled),
         read: Some(read),
         allocate: Some(allocate),
         error: [0; 256],
     };
     // SAFETY: the bridge retains no pointers after returning. libjpeg's
     // non-local error exits stay entirely inside the C call.
-    if unsafe { ffi::r9_decode_jpeg(&mut request) } == 0 {
+    let result = unsafe { ffi::r9_decode_jpeg(&mut request) };
+    if stop() {
+        return Err("decode cancelled".into());
+    }
+
+    if result == 0 {
         if let Some(err) = decoder.error {
             return Err(err);
         }
@@ -116,7 +134,31 @@ mod tests {
 
     use super::*;
 
+    fn decode(source: impl Read) -> Result<Media> {
+        super::decode(source, || false)
+    }
+
     const CHART: &[u8] = include_bytes!("../../tests/fixtures/decode/chart.jpg");
+
+    #[test]
+    fn cancels_during_progress_even_with_all_bytes_buffered() {
+        for jpeg in [
+            CHART,
+            include_bytes!("../../tests/fixtures/decode/progressive.jpg").as_slice(),
+        ] {
+            let checks = std::cell::Cell::new(0);
+            let mut source = Cursor::new(jpeg);
+            let result = super::decode(&mut source, || {
+                checks.set(checks.get() + 1);
+                checks.get() >= 4
+            });
+            assert_eq!(source.position(), jpeg.len() as u64);
+            assert_eq!(result.err().unwrap().to_string(), "decode cancelled");
+            // Allocation, three progress callbacks and the final Rust check.
+            assert_eq!(checks.get(), 5);
+            assert!(decode(jpeg).is_ok());
+        }
+    }
 
     #[test]
     fn checks_frame_budget_before_decoding() {

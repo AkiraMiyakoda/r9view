@@ -214,6 +214,7 @@ impl Media {
         let (lower, upper) = frames.size_hint();
         let count = upper.filter(|&n| n == lower);
         let first = TimedFrame::from(frames.next().transpose()?.ok_or("empty animation")?);
+        input.check()?;
         let animation = frames.next().transpose()?.map(|second| {
             let second = TimedFrame::from(second);
             let mut cache = Cache::start(plays, count, first.pixels.as_raw().len());

@@ -60,6 +60,7 @@ target/debug/r9view "$work/images"
 
 | Scenario | Steps | Expected observation |
 | --- | --- | --- |
+| [Rapid navigation](viewer.md#opening-and-replacing-images) | Disable the image cache. Place two large JPEGs between two small images. Starting on the first file, press Right three times during decoding. Then press Left and immediately Right. | The last file appears. Superseded decodes that reached a checkpoint log `cancelled` without a failure toast. Reversing to the last file keeps its view. |
 | [Directory navigation](viewer.md#directory-snapshot) | With defaults, press Right twice, then Left. Wait for each navigation to finish before pressing the next key. | Start at `photo2.png` (1 of 3). Skip the corrupt entry to `photo10.png` (3 of 3), stop there, then return to the first file. |
 | [Content detection](media.md#format-selection) | Open `photo.bin` directly. Open a copy named `photo.jpg` next. | Both decode as PNG and warn about the suffix. Only the JPEG-named copy receives a list position after scanning. |
 | [Zoom and scroll](rendering.md#scrolling) | Choose a size larger than the viewport. Pan, then Ctrl+wheel over a recognizable point away from the edges. | The point stays under the pointer within rounding and scroll limits. Fit restores the entire picture. |
