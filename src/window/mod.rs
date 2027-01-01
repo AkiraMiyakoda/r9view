@@ -73,6 +73,25 @@ struct Conditions {
 pub(crate) struct InitialWindow {
     pub(crate) window: Arc<Window>,
     state: state::State,
+    instance: wgpu::Instance,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    gpu: Gpu,
+    svg_mode: Option<ViewMode>,
+}
+
+impl InitialWindow {
+    pub(crate) fn svg_target(&mut self, intrinsic: (u32, u32)) -> (u32, u32) {
+        let (mode, target) = svg_layout(
+            r9view::config::get().view.mode,
+            ViewMode::Fit,
+            status::content(self.window.inner_size().into(), self.window.scale_factor()),
+            intrinsic,
+            self.gpu.device.limits().max_texture_dimension_2d,
+        );
+        self.svg_mode = Some(mode);
+        target
+    }
 }
 
 pub(crate) struct View {
@@ -114,27 +133,11 @@ impl View {
             .with_maximized(state.maximized)
             .with_title("r9view")
             .with_resizable(true);
-        Ok(InitialWindow {
-            window: Arc::new(events.create_window(attributes)?),
-            state,
-        })
-    }
-
-    pub(crate) async fn empty(window: InitialWindow) -> Result<Self> {
-        let blank = image::RgbaImage::new(1, 1);
-        let mut view = Self::new(window, None, Arc::new(blank), None, None).await?;
-        view.renderer.empty = true;
-        Ok(view)
-    }
-
-    pub(crate) async fn new(
-        initial: InitialWindow, svg_size: Option<(u32, u32)>, first: Arc<image::RgbaImage>,
-        info: Option<status::Info>, playback: Option<Playback>,
-    ) -> Result<Self> {
-        let InitialWindow { window, state } = initial;
+        // Check the actual device limit before requesting the first SVG raster.
+        let window = Arc::new(events.create_window(attributes)?);
         let instance = wgpu::Instance::default();
         let surface = instance.create_surface(window.clone())?;
-        let (gpu, adapter) = Gpu::open(&instance, Some(&surface)).await?;
+        let (gpu, adapter) = pollster::block_on(Gpu::open(&instance, Some(&surface)))?;
         let mut config = surface
             .get_default_config(&adapter, 1, 1)
             .ok_or("unsupported surface")?;
@@ -150,6 +153,38 @@ impl View {
             })
             .ok_or("no 8-bit sRGB surface")?;
         eprintln!("surface_format={:?}", config.format);
+        Ok(InitialWindow {
+            window,
+            state,
+            instance,
+            surface,
+            config,
+            gpu,
+            svg_mode: None,
+        })
+    }
+
+    pub(crate) fn empty(window: InitialWindow) -> Result<Self> {
+        let blank = image::RgbaImage::new(1, 1);
+        let mut view = Self::new(window, None, Arc::new(blank), None, None)?;
+        view.renderer.empty = true;
+        Ok(view)
+    }
+
+    pub(crate) fn new(
+        initial: InitialWindow, svg_size: Option<(u32, u32)>, first: Arc<image::RgbaImage>,
+        info: Option<status::Info>, playback: Option<Playback>,
+    ) -> Result<Self> {
+        let InitialWindow {
+            window,
+            state,
+            instance,
+            surface,
+            config,
+            gpu,
+            svg_mode,
+        } = initial;
+        let mode = svg_size.and(svg_mode).unwrap_or(r9view::config::get().view.mode);
         let mut renderer = Renderer::new_image(&gpu, &first, config.format, playback.is_some())?;
         if let Some(size) = svg_size {
             renderer.set_svg(size);
@@ -171,8 +206,8 @@ impl View {
             menu: None,
             navigation: Navigation::default(),
             popup: None,
-            mode: r9view::config::get().view.mode,
-            last_fit: match r9view::config::get().view.mode {
+            mode,
+            last_fit: match mode {
                 ViewMode::ShrinkOnly => ViewMode::ShrinkOnly,
                 _ => ViewMode::Fit,
             },
@@ -281,7 +316,7 @@ impl View {
             }),
         )?;
         if let Some(size) = svg_size {
-            self.mode = self.svg_mode(size);
+            self.mode = self.svg_layout(size).0;
             self.renderer.set_svg(size);
         }
         self.svg_pending = None;
@@ -429,13 +464,17 @@ impl View {
     }
 
     pub(crate) fn svg_target(&self, intrinsic: (u32, u32)) -> (u32, u32) {
-        svg_target(&self.window, self.svg_mode(intrinsic), intrinsic)
+        self.svg_layout(intrinsic).1
     }
 
-    fn svg_mode(&self, intrinsic: (u32, u32)) -> ViewMode {
-        let target = svg_target(&self.window, self.mode, intrinsic);
-        let limit = self.gpu.device.limits().max_texture_dimension_2d;
-        svg_mode_for_target(self.mode, self.last_fit, target, limit)
+    fn svg_layout(&self, intrinsic: (u32, u32)) -> (ViewMode, (u32, u32)) {
+        svg_layout(
+            self.mode,
+            self.last_fit,
+            status::content(self.window.inner_size().into(), self.window.scale_factor()),
+            intrinsic,
+            self.gpu.device.limits().max_texture_dimension_2d,
+        )
     }
 
     pub(crate) fn svg_frame(&mut self, result: std::result::Result<Arc<image::RgbaImage>, String>) -> Result<()> {
@@ -925,23 +964,21 @@ impl View {
     }
 }
 
-pub(crate) fn svg_target(window: &Window, mode: ViewMode, intrinsic: (u32, u32)) -> (u32, u32) {
-    let (w, h) = status::content(window.inner_size().into(), window.scale_factor());
-    mode.size((w.max(1), h.max(1)), intrinsic)
-}
-
 fn svg_fits((width, height): (u32, u32), limit: u32) -> bool {
     let bytes = r9view::config::get().memory.max_frame_mib * r9view::config::MIB;
     width.max(height) <= limit && u64::from(width) * u64::from(height) <= (bytes / 4) as u64
 }
 
-// A fixed scale carried over from the previous image can exceed the SVG
-// rasterization limits even at 100%. Preserve the user's last fit mode.
-fn svg_mode_for_target(mode: ViewMode, last_fit: ViewMode, target: (u32, u32), limit: u32) -> ViewMode {
+// Keep the requested raster size and the viewer's effective mode in sync.
+fn svg_layout(
+    mode: ViewMode, last_fit: ViewMode, (w, h): (u32, u32), intrinsic: (u32, u32), limit: u32,
+) -> (ViewMode, (u32, u32)) {
+    let content = (w.max(1), h.max(1));
+    let target = mode.size(content, intrinsic);
     if !mode.is_fit() && !svg_fits(target, limit) {
-        last_fit
+        (last_fit, last_fit.size(content, intrinsic))
     } else {
-        mode
+        (mode, target)
     }
 }
 
@@ -989,12 +1026,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_svg_zoom_selects_a_safe_raster_and_matching_mode() {
+        use ViewMode::*;
+
+        let layout = |image, limit| svg_layout(Zoom(9.), Fit, (800, 600), image, limit);
+        assert_eq!(layout((2000, 2000), 32768), (Fit, (600, 600)));
+        assert_eq!(layout((2000, 100), 16384), (Fit, (800, 40)));
+        assert_eq!(layout((100, 100), 16384), (Zoom(9.), (900, 900)));
+    }
+
+    #[test]
     fn svg_navigation_falls_back_only_when_fixed_scale_exceeds_limits() {
         use ViewMode::*;
 
         let content = (800, 600);
-        let select =
-            |mode: ViewMode, last_fit, image| svg_mode_for_target(mode, last_fit, mode.size(content, image), 16384);
+        let select = |mode: ViewMode, last_fit, image| svg_layout(mode, last_fit, content, image, 16384).0;
         for last_fit in [Fit, ShrinkOnly] {
             // Exceed the texture dimension and the 512 MiB frame budget independently.
             assert_eq!(select(Actual, last_fit, (16385, 100)), last_fit);

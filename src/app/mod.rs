@@ -150,11 +150,7 @@ impl App {
             source.decoder.request_svg(view.svg_target(intrinsic))
         } else if let Some(current) = self.current.as_ref().filter(|s| s.id == id) {
             let window = self.initial_window.insert(View::window(events, self.backend.as_ref())?);
-            current.decoder.request_svg(window::svg_target(
-                &window.window,
-                r9view::config::get().view.mode,
-                intrinsic,
-            ))
+            current.decoder.request_svg(window.svg_target(intrinsic))
         } else {
             Ok(())
         }
@@ -378,8 +374,7 @@ impl App {
 impl ApplicationHandler<Message> for App {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.current.is_none() && self.view.is_none() {
-            let result =
-                View::window(events, self.backend.as_ref()).and_then(|window| pollster::block_on(View::empty(window)));
+            let result = View::window(events, self.backend.as_ref()).and_then(View::empty);
             self.install_view(events, result);
         }
     }
@@ -581,7 +576,7 @@ impl ApplicationHandler<Message> for App {
                     .initial_window
                     .take()
                     .map_or_else(|| View::window(events, self.backend.as_ref()), Ok)
-                    .and_then(|window| pollster::block_on(View::new(window, svg_size, first, Some(info), playback)));
+                    .and_then(|window| View::new(window, svg_size, first, Some(info), playback));
                 self.install_view(events, result);
                 if self.view.is_some() {
                     self.source_changed();
