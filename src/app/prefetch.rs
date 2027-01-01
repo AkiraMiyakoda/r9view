@@ -69,6 +69,10 @@ impl Prefetch {
             let counts = &r9view::config::get().prefetch;
             self.targets = targets(folder, current, counts.previous, counts.next);
         }
+        if let Some(source) = self.active.take_if(|s| !self.targets.contains(&s.path)) {
+            retired.retire(source.decoder);
+        }
+
         self.trim(retired, image_cache_limit());
     }
 
@@ -111,8 +115,6 @@ impl Prefetch {
     }
 
     pub fn start(&mut self, mut spawn: impl FnMut(PathBuf) -> std::io::Result<Source>) {
-        // Let an obsolete in-flight decode finish before launching another.
-        // Rapid navigation must not start an unbounded number of workers.
         if self.active.is_some() {
             return;
         }
@@ -249,6 +251,26 @@ mod tests {
         );
         cache.trim(&mut retired, first.as_raw().len() - 1);
         assert!(cache.take_history(&path).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn obsolete_prefetch_cannot_reenter_the_cache() -> r9view::Result<()> {
+        let current = Path::new("tests/fixtures/checker.png");
+        let folder = Folder::scan(current)?;
+        let mut cache = Prefetch::default();
+        let mut retired = RetiredDecoders::default();
+        cache.plan(Some(&folder), current, &mut retired);
+        cache.start(|path| {
+            let decoder = Decoder::prefetch(path.clone(), |_| true, |_| true)?;
+            Ok(Source { id: 7, path, decoder })
+        });
+        cache.plan(Some(&folder), current, &mut retired);
+        assert!(cache.active.is_some());
+        cache.plan(None, current, &mut retired);
+        assert!(cache.active.is_none());
+        cache.ready(7, 42, &mut retired);
+        assert!(cache.cached.is_empty());
         Ok(())
     }
 

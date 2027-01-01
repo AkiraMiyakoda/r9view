@@ -8,6 +8,7 @@
 
 struct r9_jpeg {
     void *user;
+    int (*cancelled)(void *user);
     // Return bytes available until the next read, zero at EOF or SIZE_MAX on error.
     size_t (*read)(void *user, const uint8_t **bytes);
     // Return width * height * 4 writable bytes, or NULL to reject the image.

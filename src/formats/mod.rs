@@ -146,7 +146,7 @@ pub(crate) fn prepare(encoded: Encoded) -> Result<Prepared> {
         Format::Png => apng::decode(input.clone()),
         Format::WebP => webp(input.clone()),
         Format::Heic | Format::Heif => heif::decode(&input),
-        Format::Jpeg => jpeg::decode(input.cursor()),
+        Format::Jpeg => jpeg::decode(input.cursor(), || input.cancelled()),
         Format::Tiff => raster(ImageFormat::Tiff),
         Format::Bmp => raster(ImageFormat::Bmp),
         Format::Ico => ico::decode(&input),

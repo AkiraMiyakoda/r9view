@@ -21,6 +21,7 @@ struct errors {
 
 struct source {
     struct jpeg_source_mgr base;
+    struct jpeg_progress_mgr monitor;
     struct r9_jpeg *request;
     int eof;
     JOCTET *app1;
@@ -30,6 +31,16 @@ struct source {
 static void fail(j_common_ptr c)
 {
     longjmp(((struct errors *)c->err)->jump, 1);
+}
+
+// libjpeg reports both progressive input passes and output scanlines.
+// Jump only after returning from Rust, through the normal cleanup path.
+static void progress(j_common_ptr common)
+{
+    j_decompress_ptr c = (j_decompress_ptr)common;
+    struct r9_jpeg *request = ((struct source *)c->src)->request;
+    if (request->cancelled(request->user))
+        ERREXIT(c, JERR_FILE_READ);
 }
 
 static void quiet(j_common_ptr c) { (void)c; }
@@ -129,6 +140,8 @@ static int decode(j_decompress_ptr c, struct errors *err, struct source *source)
     }
     jpeg_create_decompress(c);
     c->src = &source->base;
+    source->monitor.progress_monitor = progress;
+    c->progress = &source->monitor;
     jpeg_set_marker_processor(c, JPEG_APP0 + 1, app1);
     jpeg_read_header(c, TRUE);
     if (c->data_precision != 8)

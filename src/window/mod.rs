@@ -10,6 +10,7 @@ mod toast;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use std::time::Instant;
 
 use r9view::Result;
@@ -97,6 +98,41 @@ impl InitialWindow {
     }
 }
 
+#[derive(Default)]
+struct LoadingStatus {
+    text: Option<String>,
+    deadline: Option<Instant>,
+}
+
+impl LoadingStatus {
+    // Only the first move in an uninterrupted sequence starts the delay.
+    // Return true when a previously visible line needs replacing or clearing.
+    fn update(&mut self, text: Option<String>, now: Instant) -> bool {
+        if self.text == text {
+            return false;
+        }
+
+        let visible = self.text.is_some() && self.deadline.is_none();
+        if text.is_none() {
+            self.deadline = None;
+        } else if self.text.is_none() {
+            self.deadline = Some(now + Duration::from_millis(100));
+        }
+
+        self.text = text;
+        visible
+    }
+
+    fn visible(&mut self, now: Instant) -> Option<&str> {
+        if self.deadline.is_some_and(|due| now < due) {
+            return None;
+        }
+
+        self.deadline = None;
+        self.text.as_deref()
+    }
+}
+
 pub(crate) struct View {
     state: state::State,
     modifiers: ModifiersState,
@@ -106,6 +142,7 @@ pub(crate) struct View {
     pixels: Arc<image::RgbaImage>,
     info: Option<status::Info>,
     toast: Option<Toast>,
+    loading: LoadingStatus,
     playback: Option<Playback>,
     drag: Gesture,
     cursor_icon: CursorIcon,
@@ -204,6 +241,7 @@ impl View {
             pixels: first,
             info,
             toast: None,
+            loading: LoadingStatus::default(),
             playback,
             drag: Default::default(),
             cursor_icon: CursorIcon::Default,
@@ -267,7 +305,17 @@ impl View {
         }
     }
 
-    pub(crate) fn set_navigation(&mut self, position: Option<(usize, usize)>, navigation: Navigation) {
+    pub(crate) fn set_navigation(
+        &mut self, position: Option<(usize, usize)>, loading: Option<String>, navigation: Navigation,
+    ) {
+        if r9view::config::get().view.show_status_bar && self.loading.update(loading, Instant::now()) {
+            if self.loading.text.is_none() {
+                self.last = None;
+            }
+
+            self.window.request_redraw();
+        }
+
         self.navigation = navigation;
         if let Some(menu) = &mut self.menu {
             menu.navigation = navigation;
@@ -368,6 +416,12 @@ impl View {
 
         let content = status::content(state.size, state.scale);
         self.renderer.prepare_scrollbars(content, state.scale, self.mode);
+        // The loading line can change without invalidating the image or title.
+        let loading = self.loading.visible(Instant::now());
+        if let Some(text) = loading {
+            self.renderer.set_status_text(state.size, state.scale, text);
+        }
+
         if self.last.as_ref() != Some(&state) {
             self.state.update(&state, self.window.is_maximized());
             self.renderer.set_toast(
@@ -377,7 +431,10 @@ impl View {
             );
             if let (Some((path, _)), Some(info)) = (source, &self.info) {
                 let dims = self.renderer.dimensions;
-                self.renderer.set_status(state.size, state.scale, self.mode, info);
+                if loading.is_none() {
+                    self.renderer.set_status(state.size, state.scale, self.mode, info);
+                }
+
                 let display = self.mode.size(content, dims);
                 self.window.set_title(&format!(
                     "{} — r9view",
@@ -543,7 +600,7 @@ impl View {
         let toast = self.toast.as_ref().and_then(Toast::fade_out);
         if state.size.0 > 0
             && state.size.1 > 0
-            && let Some(due) = animation.into_iter().chain(toast).min()
+            && let Some(due) = animation.into_iter().chain(toast).chain(self.loading.deadline).min()
         {
             if Instant::now() >= due {
                 self.window.request_redraw();
@@ -1044,6 +1101,35 @@ fn wheel_steps(remainder: &mut f64, delta: f64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_delay_survives_repeats_and_clears_on_return() {
+        let mut status = LoadingStatus::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(!status.update(Some("second".into()), start));
+        assert!(!status.update(Some("third".into()), at(80)));
+        assert_eq!(status.deadline, Some(at(100)));
+        assert_eq!(status.visible(at(99)), None);
+        assert_eq!(status.visible(at(100)), Some("third"));
+        assert_eq!(status.deadline, None);
+        assert!(status.update(Some("fourth".into()), at(110)));
+        assert_eq!(status.visible(at(110)), Some("fourth"));
+        assert!(status.update(None, at(120)));
+        assert_eq!(status.visible(at(120)), None);
+        assert!(!status.update(Some("second".into()), at(130)));
+        assert_eq!(status.deadline, Some(at(230)));
+    }
+
+    #[test]
+    fn fast_navigation_cancels_the_timer_without_a_redraw() {
+        let mut status = LoadingStatus::default();
+        let start = Instant::now();
+        assert!(!status.update(Some("second".into()), start));
+        assert!(!status.update(None, start + Duration::from_millis(30)));
+        assert_eq!(status.deadline, None);
+        assert_eq!(status.visible(start + Duration::from_secs(1)), None);
+    }
 
     #[test]
     fn startup_svg_zoom_selects_a_safe_raster_and_matching_mode() {

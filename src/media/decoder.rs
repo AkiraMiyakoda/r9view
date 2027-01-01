@@ -21,6 +21,7 @@ use super::animation::Media;
 use super::animation::Playback;
 use super::animation::Replay;
 use super::animation::TimedFrame;
+use super::input::Cancel;
 use super::input::Input;
 use crate::formats;
 use crate::formats::Prepared;
@@ -52,6 +53,7 @@ pub enum Decoded {
 
 // Keep the event-loop proxy inside the worker until shutdown joins it.
 pub struct Decoder {
+    cancel: Cancel,
     document: Arc<OnceLock<formats::Svg>>,
     snapshot: Arc<Mutex<Option<Snapshot>>>,
     request: Option<SyncSender<Request>>,
@@ -65,8 +67,14 @@ pub struct RetiredDecoders(Vec<Decoder>);
 
 impl RetiredDecoders {
     pub fn retire(&mut self, mut decoder: Decoder) {
-        drop(decoder.request.take());
+        decoder.cancel();
         self.0.push(decoder);
+    }
+
+    /// Let one slow cancellation overlap the latest navigation. Coalesce
+    /// further requests until a worker exits instead of growing the queue.
+    pub fn can_navigate(&self) -> bool {
+        self.0.len() < 2
     }
 
     /// Returns true while there are workers left to collect.
@@ -90,7 +98,7 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    fn restore(self, path: &Path, rendered: &mut Option<Arc<RgbaImage>>) -> Option<(Prepared, Info)> {
+    fn restore(self, path: &Path, cancel: &Cancel, rendered: &mut Option<Arc<RgbaImage>>) -> Option<(Prepared, Info)> {
         let prepared = if let Some(svg) = self.document {
             *rendered = Some(self.first);
             Prepared::Svg(svg)
@@ -103,7 +111,7 @@ impl Snapshot {
                         return None;
                     }
 
-                    Input::file(file, &meta).ok()
+                    Input::file(file, &meta, cancel).ok()
                 })?),
                 None => None,
             };
@@ -128,20 +136,29 @@ impl Snapshot {
     }
 }
 
-fn timed<T, E>(path: &Path, source: &str, stage: &str, operation: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+fn timed<T, E>(
+    cancel: &Cancel, path: &Path, source: &str, stage: &str, operation: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
     let start = Instant::now();
     let result = operation();
     let ms = start.elapsed().as_secs_f64() * 1000.0;
-    let status = if result.is_ok() { "ok" } else { "failed" };
+    let status = if cancel.stopped() {
+        "cancelled"
+    } else if result.is_ok() {
+        "ok"
+    } else {
+        "failed"
+    };
     // A closed stdout pipe must not terminate the decoder worker.
     let _ = writeln!(std::io::stdout(), "[{source}] {stage} {status} {ms:.2} ms {path:?}");
     result
 }
 
-fn read(path: &Path, source: &str) -> crate::Result<(Prepared, Info)> {
-    let input = timed(path, source, "read", || formats::read_image(path))?;
+fn read(path: &Path, source: &str, cancel: &Cancel) -> crate::Result<(Prepared, Info)> {
+    let input = timed(cancel, path, source, "read", || formats::read_image(path, cancel))?;
+    cancel.check()?;
     let (format, len) = input.info()?;
-    let image = timed(path, source, "decode", || formats::prepare(input))?;
+    let image = timed(cancel, path, source, "decode", || formats::prepare(input))?;
     let animated = matches!(&image, Prepared::Raster(media) if media.animation.is_some());
     Ok((image, Info::new(format, path, animated, len)))
 }
@@ -185,18 +202,25 @@ impl Decoder {
         let shared = snapshot.clone();
         let document = Arc::new(OnceLock::new());
         let export = document.clone();
+        let cancel = Cancel::default();
+        let stop = cancel.clone();
         let worker = thread::Builder::new().name("image-decode".into()).spawn(move || {
+            let emit = |event| !stop.stopped() && emit(event);
+            if stop.stopped() {
+                return;
+            }
+
             let mut loaded = None;
             let mut rendered = None;
             let mut before = stamp(&path);
             if let Some(saved) = saved.filter(|saved| Some(saved.stamp) == before)
-                && let Some(data) = saved.restore(&path, &mut rendered)
+                && let Some(data) = saved.restore(&path, &stop, &mut rendered)
             {
                 let _ = writeln!(std::io::stdout(), "[display] reuse history {path:?}");
                 loaded = Some(Ok(data));
             } else if let Some(ready) = ready {
                 if before.is_some_and(|file| file.len <= crate::config::image_cache_limit() as u64) {
-                    loaded = Some(read(&path, "prefetch"));
+                    loaded = Some(read(&path, "prefetch", &stop));
                 }
 
                 // A navigation request can arrive before decoding finishes. In
@@ -206,7 +230,11 @@ impl Decoder {
                     (Some(Ok((Prepared::Svg(_), _))), Some(file)) => file.len as usize,
                     _ => 0,
                 };
-                if !ready(cost) || !matches!(requests.recv(), Ok(Request::Activate)) {
+                if stop.stopped()
+                    || !ready(cost)
+                    || !matches!(requests.recv(), Ok(Request::Activate))
+                    || stop.stopped()
+                {
                     return;
                 }
 
@@ -219,13 +247,17 @@ impl Decoder {
                 }
             }
 
-            let (prepared, info) = match loaded.unwrap_or_else(|| read(&path, "display")) {
+            let (prepared, info) = match loaded.unwrap_or_else(|| read(&path, "display", &stop)) {
                 Ok(data) => data,
                 Err(e) => {
                     emit(Decoded::Failed(format!("{}: {e}", path.display())));
                     return;
                 }
             };
+            if stop.stopped() {
+                return;
+            }
+
             let (media, document) = match prepared {
                 Prepared::Raster(media) => (media, None),
                 Prepared::Svg(svg) => {
@@ -235,8 +267,12 @@ impl Decoder {
                     let Ok(Request::Svg(size)) = requests.recv() else {
                         return;
                     };
+                    if stop.stopped() {
+                        return;
+                    }
+
                     let pixels = rendered.filter(|p| p.dimensions() == size).map_or_else(
-                        || timed(&path, "display", "render-svg", || svg.render(size)).map(Arc::new),
+                        || timed(&stop, &path, "display", "render-svg", || svg.render(size)).map(Arc::new),
                         Ok,
                     );
                     match pixels {
@@ -275,7 +311,9 @@ impl Decoder {
             }
 
             if let Some(svg) = document {
-                while let Ok(Request::Svg(size)) = requests.recv() {
+                while let Ok(Request::Svg(size)) = requests.recv()
+                    && !stop.stopped()
+                {
                     let frame = svg.render(size).map(Arc::new).map_err(|e| e.to_string());
                     if let Ok(pixels) = &frame
                         && let Some(saved) = shared.lock().unwrap().as_mut()
@@ -292,7 +330,9 @@ impl Decoder {
             let Some(mut animation) = animation else {
                 return;
             };
-            while let Ok(request) = requests.recv() {
+            while let Ok(request) = requests.recv()
+                && !stop.stopped()
+            {
                 let cached = animation.is_cached();
                 let frame = match request {
                     Request::Next => animation.read_next(),
@@ -321,6 +361,7 @@ impl Decoder {
             }
         })?;
         Ok(Self {
+            cancel,
             document,
             snapshot,
             request: Some(request),
@@ -355,9 +396,14 @@ impl Decoder {
             .map_err(|e| format!("decoder: {e}").into())
     }
 
-    pub fn shutdown(&mut self) {
-        // Disconnect first so a worker blocked in recv can finish.
+    /// Signal running work and wake a parked worker without joining it.
+    fn cancel(&mut self) {
+        self.cancel.stop();
         drop(self.request.take());
+    }
+
+    pub fn shutdown(&mut self) {
+        self.cancel();
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
@@ -726,19 +772,23 @@ mod tests {
         assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Next(Some(_))));
 
         let mut retired = RetiredDecoders::default();
+        decoder.request_next()?;
         retired.retire(decoder);
         assert!(retired.reap());
+        assert!(retired.can_navigate());
 
         let (tx, idle) = mpsc::channel();
         let peer = Decoder::spawn("tests/fixtures/bounce.gif".into(), move |event| tx.send(event).is_ok())?;
         assert!(matches!(idle.recv_timeout(TIMEOUT)?, Decoded::Loaded { .. }));
         retired.retire(peer);
+        assert!(!retired.can_navigate());
         let deadline = Instant::now() + TIMEOUT;
         while retired.0.len() > 1 {
             assert!(retired.reap());
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
+        assert!(retired.can_navigate());
         release.send(())?;
         retired.shutdown();
         assert!(!retired.reap());
@@ -755,7 +805,11 @@ mod tests {
             assert!(matches!(rx.recv_timeout(TIMEOUT), Ok(Decoded::Loaded { .. })));
             decoder.request_next().unwrap();
             decoder.shutdown();
-            assert!(matches!(rx.try_recv(), Ok(Decoded::Next(Some(_)))));
+            // A result already sent before cancellation may still be queued.
+            if let Ok(event) = rx.try_recv() {
+                assert!(matches!(event, Decoded::Next(Some(_))));
+            }
+
             assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
             assert!(decoder.request_next().is_err());
             decoder.shutdown();

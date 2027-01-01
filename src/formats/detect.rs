@@ -21,7 +21,27 @@ use super::Format;
 use super::svg;
 use crate::Result;
 use crate::i18n::LOADER;
+use crate::media::input::Cancel;
 use crate::media::input::Input;
+
+struct Probe<'a> {
+    file: File,
+    cancel: &'a Cancel,
+}
+
+impl Read for Probe<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.cancel.check()?;
+        let n = buf.len().min(PREFIX_LIMIT);
+        self.file.read(&mut buf[..n])
+    }
+}
+
+impl Seek for Probe<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
 
 // The SVG root must occur within this prefix. Also bound storage for ftyp probing.
 const PREFIX_LIMIT: usize = 64 * 1024;
@@ -29,9 +49,13 @@ const PREFIX_LIMIT: usize = 64 * 1024;
 const HEADER: usize = 16;
 
 /// Probe before choosing whether to retain the open file or take a byte snapshot.
-pub(crate) fn read_image(path: &Path) -> Result<Encoded> {
-    let mut file = File::open(path)?;
-    let meta = file.metadata()?;
+pub(crate) fn read_image(path: &Path, cancel: &Cancel) -> Result<Encoded> {
+    cancel.check()?;
+    let mut file = Probe {
+        file: File::open(path)?,
+        cancel,
+    };
+    let meta = file.file.metadata()?;
     let mut bytes = Vec::with_capacity(HEADER);
     let format = probe(&mut file, &mut bytes)?;
     let known_size = meta.is_file() && meta.len() != 0;
@@ -41,7 +65,7 @@ pub(crate) fn read_image(path: &Path) -> Result<Encoded> {
     }
 
     if known_size {
-        let input = Input::file(file, &meta)?;
+        let input = Input::file(file.file, &meta, cancel)?;
         input.check()?;
         return Ok(Encoded::Raster(input, format));
     }

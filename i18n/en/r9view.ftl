@@ -33,6 +33,7 @@ chooser-local = Select a local file.
 status-drop = Drop an image or folder here
 status-open = Press { $shortcut } to open an image, or drop an image or folder here
 # $format is the detected format name, e.g. GIF or JPEG XL.
+status-loading = Loading…
 status-animated = { $format } (Animated)
 # $label includes the format and any animation marker.
 # $extension is the actual file extension without the leading dot.

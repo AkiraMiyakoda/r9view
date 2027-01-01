@@ -12,12 +12,37 @@ use std::io::SeekFrom;
 use std::io::{self};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use i18n_embed_fl::fl;
 
 use super::animation::Bytes;
 use crate::i18n::LOADER;
+
+/// A one-way stop signal. It publishes no other state.
+#[derive(Clone, Default)]
+pub(crate) struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn check(&self) -> io::Result<()> {
+        if self.stopped() {
+            // Interrupted would cause read_exact and read_to_end to retry.
+            return Err(io::Error::other("decode cancelled"));
+        }
+
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub(crate) enum Input {
@@ -26,13 +51,15 @@ pub(crate) enum Input {
         file: Arc<File>,
         len: u64,
         modified: SystemTime,
+        cancel: Cancel,
     },
 }
 
 impl Input {
-    pub fn file(file: File, meta: &std::fs::Metadata) -> io::Result<Self> {
+    pub fn file(file: File, meta: &std::fs::Metadata, cancel: &Cancel) -> io::Result<Self> {
         Ok(Self::File {
             file: Arc::new(file),
+            cancel: cancel.clone(),
             len: meta.len(),
             modified: meta.modified()?,
         })
@@ -46,7 +73,14 @@ impl Input {
     }
 
     pub fn check(&self) -> crate::Result<()> {
-        if let Self::File { file, len, modified } = self {
+        if let Self::File {
+            file,
+            len,
+            modified,
+            cancel,
+        } = self
+        {
+            cancel.check()?;
             // Renames and unlinks change ctime, but leave these fields intact.
             let meta = file.metadata()?;
             if meta.len() != *len || meta.modified()? != *modified {
@@ -55,6 +89,10 @@ impl Input {
         }
 
         Ok(())
+    }
+
+    pub fn cancelled(&self) -> bool {
+        matches!(self, Self::File {cancel, ..} if cancel.stopped())
     }
 
     pub fn cursor(&self) -> Reader {
@@ -88,7 +126,11 @@ impl Read for Reader {
                 buf[..n].copy_from_slice(&bytes[start..start + n]);
                 n
             }
-            Input::File { file, .. } => file.read_at(&mut buf[..n], self.pos)?,
+            Input::File { file, cancel, .. } => {
+                cancel.check()?;
+                // Bound the time between checks for large codec range reads.
+                file.read_at(&mut buf[..n.min(64 * 1024)], self.pos)?
+            }
         };
         self.pos += read as u64;
         Ok(read)

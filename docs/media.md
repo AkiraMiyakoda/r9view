@@ -96,6 +96,14 @@ An unspecified or zero delay becomes **100 ms**. Positive fractional delays reta
 
 Internally, zero plays means infinite and a positive count includes the current pass. APNG and JPEG XL provide play counts. WebP uses its decoded loop count. GIF with a positive repeat count and AVIF with a finite repetition count add one initial play. AVIF treats unknown or infinite repetition as unlimited.
 
+## Decode cancellation
+
+Each worker has a one-way stop flag. Retiring a worker sets the flag and closes its request channel. The event loop collects finished workers without blocking on running ones. Shutdown joins the remaining workers. Cancellation suppresses further image and error notifications. Source IDs protect against notifications already in transit.
+
+File probes, SVG document reads and raster file cursors check the flag before reads of up to 64 KiB. JPEG also checks before allocating the frame and during libjpeg progress callbacks, including progressive input passes and output scanlines. A cancelled decode never supplies a partial frame. Cancellation is cooperative. An outstanding system call, a codec working on buffered data without callbacks, SVG parsing or rasterization can continue until control returns to a checkpoint.
+
+Navigation can start while one retired worker finishes. With two or more outstanding retirements the viewer keeps the latest destination and checks again after at most 5 ms of event-loop sleep. It resumes speculative work once retired workers have exited. A new prefetch plan cancels an active decode outside its target list. Matching workers remain eligible for activation.
+
 ## Prefetch and history
 
 Two separate budgets govern reuse. Neither is a limit on total process memory. The currently displayed image, in-flight work, codec allocations, GPU textures and the parsed SVG tree can incur additional costs.
