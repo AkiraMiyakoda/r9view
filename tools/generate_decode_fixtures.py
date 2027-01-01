@@ -71,6 +71,7 @@ def main():
     frames = [chart(i) for i in range(3)]
     rgb, rgba = frames[0], chart(alpha=True)
     rgb.save(OUT / "chart.jpg", quality=100, subsampling=0)
+    rgb.convert("CMYK").save(OUT / "cmyk.jpg", quality=100, subsampling=0)
     rgb.save(OUT / "progressive.jpg", quality=100, subsampling=0, progressive=True)
     rgb.save(OUT / "chart.bmp")
     rgb.save(OUT / "chart.gif")

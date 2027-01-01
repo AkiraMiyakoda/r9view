@@ -2825,6 +2825,7 @@ dependencies = [
  "arboard",
  "ashpd",
  "bindgen",
+ "cc",
  "clap",
  "egui",
  "egui-wgpu",
@@ -2853,8 +2854,6 @@ dependencies = [
  "wgpu",
  "winit",
  "x11rb",
- "zune-core",
- "zune-jpeg",
 ]
 
 [[package]]

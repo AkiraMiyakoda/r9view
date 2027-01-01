@@ -3,19 +3,15 @@
 // This software is released under the MIT License.
 // https://opensource.org/licenses/MIT
 
-//! Decode JPEG directly into the display pixel format.
-use std::io::BufRead;
-use std::io::BufReader;
+//! System libjpeg-turbo with a bounded source and Rust-owned RGBA output.
+use std::ffi::CStr;
+use std::ffi::c_void;
+use std::io::ErrorKind;
 use std::io::Read;
-use std::io::Seek;
-use std::io::SeekFrom;
-use std::io::{self};
+use std::ptr;
 
 use image::RgbaImage;
 use image::metadata::Orientation;
-use zune_core::colorspace::ColorSpace;
-use zune_core::options::DecoderOptions;
-use zune_jpeg::JpegDecoder;
 
 use super::exif_orientation;
 use super::oriented;
@@ -23,76 +19,95 @@ use crate::Result;
 use crate::animation::Media;
 use crate::animation::check_frame_size;
 
+mod ffi {
+    include!(concat!(env!("OUT_DIR"), "/jpeg.rs"));
+}
+
 const BUFFER_SIZE: usize = 64 * 1024;
 
-pub(super) fn decode(source: impl Read + Seek) -> Result<Media> {
-    let reader = JpegReader(BufReader::with_capacity(BUFFER_SIZE, source));
-    let options = DecoderOptions::default()
-        .set_strict_mode(false)
-        .set_max_width(u16::MAX.into())
-        .set_max_height(u16::MAX.into())
-        .jpeg_set_out_colorspace(ColorSpace::RGBA);
-    let mut decoder = JpegDecoder::new_with_options(reader, options);
-    decoder.decode_headers()?;
-    let (w, h) = decoder.dimensions().ok_or("missing JPEG dimensions")?;
-    let (w, h) = (u32::try_from(w)?, u32::try_from(h)?);
-    check_frame_size(w, h)?;
-    // Preserve the previous image decoder's allocation limit for its native output.
-    let channels = match decoder.input_colorspace() {
-        Some(ColorSpace::Luma) => 1,
-        Some(ColorSpace::LumaA) => 2,
-        Some(ColorSpace::RGBA) => 4,
-        _ => 3,
-    };
-    image::Limits::default().reserve(u64::from(w) * u64::from(h) * channels)?;
-    let orientation = decoder
-        .exif()
-        .and_then(|data| exif_orientation(data))
-        .unwrap_or(Orientation::NoTransforms);
-    let pixels = RgbaImage::from_raw(w, h, decoder.decode()?).ok_or("invalid JPEG pixels")?;
-    Ok(Media::still(oriented(pixels, orientation)))
+struct Decoder<'a> {
+    source: &'a mut dyn Read,
+    buffer: Vec<u8>,
+    pixels: Option<RgbaImage>,
+    orientation: Orientation,
+    error: Option<Box<dyn std::error::Error>>,
 }
 
-// zune-core peeks by reading and seeking backwards. BufReader::seek would
-// discard the buffer on every peek, even for a single byte.
-struct JpegReader<R>(BufReader<R>);
-
-impl<R: Read> Read for JpegReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.read(buf)
-    }
-}
-
-impl<R: Read> BufRead for JpegReader<R> {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        self.0.fill_buf()
-    }
-
-    fn consume(&mut self, n: usize) {
-        self.0.consume(n);
-    }
-}
-
-impl<R: Read + Seek> Seek for JpegReader<R> {
-    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        let delta = match from {
-            SeekFrom::Current(delta) => delta,
-            SeekFrom::Start(pos) => {
-                let delta = i128::from(pos) - i128::from(self.stream_position()?);
-                let Ok(delta) = i64::try_from(delta) else {
-                    return self.0.seek(from);
-                };
-                delta
+unsafe extern "C" fn read(user: *mut c_void, bytes: *mut *const u8) -> usize {
+    // SAFETY: decode lends the decoder to synchronous, non-overlapping
+    // callbacks. The input allocation remains valid until the next read.
+    let decoder = unsafe { &mut *user.cast::<Decoder<'_>>() };
+    loop {
+        match decoder.source.read(&mut decoder.buffer) {
+            Ok(n) => {
+                unsafe { bytes.write(decoder.buffer.as_ptr()) };
+                return n;
             }
-            SeekFrom::End(_) => return self.0.seek(from),
-        };
-        self.0.seek_relative(delta)?;
-        self.stream_position()
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                decoder.error = Some(e.into());
+                return usize::MAX;
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn allocate(
+    user: *mut c_void, w: u32, h: u32, grayscale: i32, exif: *const u8, exif_len: usize,
+) -> *mut u8 {
+    // SAFETY: the bridge calls this once after parsing the header. APP1
+    // data belongs to libjpeg and is only borrowed during this callback.
+    let decoder = unsafe { &mut *user.cast::<Decoder<'_>>() };
+    if exif_len != 0 {
+        let data = unsafe { std::slice::from_raw_parts(exif, exif_len) };
+        decoder.orientation = exif_orientation(data).unwrap_or(Orientation::NoTransforms);
     }
 
-    fn stream_position(&mut self) -> io::Result<u64> {
-        self.0.stream_position()
+    match allocate_frame(w, h, grayscale != 0) {
+        Ok(image) => decoder.pixels.insert(image).as_mut_ptr(),
+        Err(e) => {
+            decoder.error = Some(e);
+            ptr::null_mut()
+        }
     }
+}
+
+fn allocate_frame(w: u32, h: u32, grayscale: bool) -> Result<RgbaImage> {
+    check_frame_size(w, h)?;
+    // Preserve the previous native grayscale/RGB allocation limit.
+    let channels = if grayscale { 1 } else { 3 };
+    image::Limits::default().reserve(u64::from(w) * u64::from(h) * channels)?;
+    Ok(RgbaImage::new(w, h))
+}
+
+pub(super) fn decode(mut source: impl Read) -> Result<Media> {
+    let mut decoder = Decoder {
+        source: &mut source,
+        buffer: vec![0; BUFFER_SIZE],
+        pixels: None,
+        orientation: Orientation::NoTransforms,
+        error: None,
+    };
+    let mut request = ffi::r9_jpeg {
+        user: ptr::from_mut(&mut decoder).cast(),
+        read: Some(read),
+        allocate: Some(allocate),
+        error: [0; 256],
+    };
+    // SAFETY: the bridge retains no pointers after returning. libjpeg's
+    // non-local error exits stay entirely inside the C call.
+    if unsafe { ffi::r9_decode_jpeg(&mut request) } == 0 {
+        if let Some(err) = decoder.error {
+            return Err(err);
+        }
+
+        // SAFETY: the zero-initialized array holds a terminated libjpeg diagnostic.
+        let message = unsafe { CStr::from_ptr(request.error.as_ptr()) };
+        return Err(format!("JPEG: {}", message.to_string_lossy()).into());
+    }
+
+    let pixels = decoder.pixels.ok_or("missing JPEG pixels")?;
+    Ok(Media::still(oriented(pixels, decoder.orientation)))
 }
 
 #[cfg(test)]
@@ -101,24 +116,57 @@ mod tests {
 
     use super::*;
 
+    const CHART: &[u8] = include_bytes!("../../tests/fixtures/decode/chart.jpg");
+
     #[test]
-    fn lookahead_reuses_buffer() -> Result<()> {
-        let mut reader = JpegReader(BufReader::with_capacity(4, Cursor::new(b"abcdefgh")));
-        let mut bytes = [0; 2];
-        reader.read_exact(&mut bytes)?;
-        assert_eq!(reader.seek(SeekFrom::Current(-2))?, 0);
-        assert_eq!(reader.fill_buf()?, b"abcd");
-        assert_eq!(reader.seek(SeekFrom::Start(1))?, 1);
-        assert_eq!(reader.fill_buf()?, b"bcd");
-        assert_eq!(reader.seek(SeekFrom::Start(6))?, 6);
-        assert_eq!(reader.fill_buf()?, b"gh");
+    fn checks_frame_budget_before_decoding() {
+        let mut bytes = CHART.to_vec();
+        let height = bytes.windows(2).position(|b| b == [0xff, 0xc0]).unwrap() + 5;
+        bytes[height..height + 4].copy_from_slice(&[0x20, 1, 0x40, 0]);
+        let err = decode(bytes.as_slice()).err().expect("oversized JPEG");
+        assert!(err.to_string().contains("RGBA8 frame 16384x8193 exceeds"), "{err}");
+    }
+
+    #[test]
+    fn skips_unrelated_metadata_and_reads_split_exif() -> Result<()> {
+        let jpeg = include_bytes!("../../tests/fixtures/oriented.jpg");
+        let exif = jpeg.windows(6).position(|b| b == b"Exif\0\0").unwrap();
+        // Put the EXIF signature across two reads after a non-EXIF APP1.
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xe1];
+        let padding = BUFFER_SIZE - exif - 3;
+        bytes.extend_from_slice(&((padding - 2) as u16).to_be_bytes());
+        bytes.resize(2 + padding, 0);
+        bytes.extend_from_slice(&jpeg[2..]);
+        assert_eq!(decode(bytes.as_slice())?.first, decode(jpeg.as_slice())?.first);
         Ok(())
+    }
+
+    #[test]
+    fn missing_end_marker_is_tolerated_but_io_errors_propagate() -> Result<()> {
+        struct FailedRead;
+
+        impl Read for FailedRead {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("JPEG read failed"))
+            }
+        }
+
+        let without_end = &CHART[..CHART.len() - 2];
+        assert_eq!(decode(without_end)?.first, decode(CHART)?.first);
+        let err = decode(without_end.chain(FailedRead)).err().expect("source failure");
+        assert_eq!(err.to_string(), "JPEG read failed");
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_app1_returns_an_error() {
+        assert!(decode(&[0xff, 0xd8, 0xff, 0xe1, 0, 1][..]).is_err());
     }
 
     #[test]
     fn stops_before_trailing_data() -> Result<()> {
         for jpeg in [
-            include_bytes!("../../tests/fixtures/decode/chart.jpg").as_slice(),
+            CHART,
             include_bytes!("../../tests/fixtures/decode/progressive.jpg").as_slice(),
         ] {
             let mut bytes = jpeg.to_vec();

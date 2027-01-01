@@ -6,6 +6,32 @@
 use std::path::PathBuf;
 
 fn main() {
+    let jpeg = pkg_config::Config::new()
+        .cargo_metadata(false)
+        .statik(false)
+        .probe("libjpeg")
+        .expect("install libjpeg-turbo development files");
+    println!("cargo:rerun-if-changed=src/formats/jpeg.c");
+    cc::Build::new()
+        .file("src/formats/jpeg.c")
+        .includes(jpeg.include_paths)
+        .compile("r9jpeg");
+    // Link the shared library after the C bridge that references it.
+    for path in jpeg.link_paths {
+        println!("cargo:rustc-link-search=native={}", path.display());
+    }
+
+    for lib in jpeg.libs {
+        println!("cargo:rustc-link-lib=dylib={lib}");
+    }
+
+    let bridge = bindgen::Builder::default()
+        .header("src/formats/jpeg.h")
+        .allowlist_function("r9_decode_jpeg")
+        .layout_tests(false)
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
+    generate(bridge, "jpeg.rs");
+
     let avif = bindings("libavif", "1.3", "#include <avif/avif.h>")
         .allowlist_function("avif(CodecName|Decoder(Create|Destroy|SetIO|Parse|SetSource|NextImage)|ResultToString)")
         .allowlist_function("avif(CropRectFromCleanApertureBox|RGBImageSetDefaults|ImageYUVToRGB)")

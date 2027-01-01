@@ -17,7 +17,7 @@ You'll need Rust 1.89 or newer with Cargo, a Wayland or X11 session, and a graph
 The release build has been verified on Ubuntu 26.04.1 LTS (x86-64). On Ubuntu, install the build dependencies and desktop libraries:
 
 ```sh
-sudo apt install build-essential pkg-config clang libclang-dev libavif-dev libheif-dev libheif-plugin-libde265 \
+sudo apt install build-essential pkg-config clang libclang-dev libjpeg-turbo8-dev libavif-dev libheif-dev libheif-plugin-libde265 \
   libfontconfig1-dev libfreetype-dev libwayland-dev libxkbcommon-dev \
   libx11-6 libxcb1 libxcursor1 libxi6 libxrandr2 libxkbcommon-x11-0 \
   libvulkan1 xdg-desktop-portal
@@ -25,7 +25,7 @@ sudo apt install build-essential pkg-config clang libclang-dev libavif-dev libhe
 
 Use the Vulkan driver and portal backend for your system. For example, many Intel and AMD systems use `mesa-vulkan-drivers`, and `xdg-desktop-portal-gtk` provides a GTK file chooser.
 
-The build uses pkg-config and libclang to generate bindings for the system libavif (1.3 or newer) and libheif (1.21 or newer). AVIF decoding requires libavif with dav1d support. On Ubuntu, HEIC and HEIF files encoded with HEVC require the separate `libheif-plugin-libde265` package. The dynamic linker does not list this plugin among the executable dependencies.
+The build requires pkg-config, libclang and the development files for libjpeg-turbo, libavif (1.3 or newer) and libheif (1.21 or newer). JPEG decoding uses the system libjpeg API with 8-bit RGBA support. AVIF decoding requires libavif with dav1d support. On Ubuntu, HEIC and HEIF files encoded with HEVC require the separate `libheif-plugin-libde265` package. The dynamic linker does not list this plugin among the executable dependencies.
 
 From the repository root, build r9view and open the sample photo:
 
