@@ -52,7 +52,7 @@ fn choice<T: PartialEq + Clone>(ui: &mut Ui, name: &str, current: &mut T, option
             .wrap_mode(egui::TextWrapMode::Wrap)
             .width(width)
             .selected_text(selected)
-            .icon(|ui, rect, visuals, _, _| {
+            .icon(|ui, rect, visuals, _| {
                 let center = rect.center();
                 ui.painter().add(egui::Shape::line(
                     vec![

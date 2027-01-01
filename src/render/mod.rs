@@ -92,21 +92,17 @@ impl Gpu {
                 compatible_surface: surface,
                 ..Default::default()
             })
-            .await
-            .ok_or("no compatible GPU adapter")?;
+            .await?;
         let info = adapter.get_info();
         eprintln!(
             "GPU={} backend={:?} type={:?}",
             info.name, info.backend, info.device_type
         );
         let (device, queue) = adapter
-            .request_device(
-                &DeviceDescriptor {
-                    required_limits: Limits::default().using_resolution(adapter.limits()),
-                    ..Default::default()
-                },
-                None,
-            )
+            .request_device(&DeviceDescriptor {
+                required_limits: Limits::default().using_resolution(adapter.limits()),
+                ..Default::default()
+            })
             .await?;
         Ok((Self { device, queue }, adapter))
     }
@@ -298,7 +294,7 @@ impl Renderer {
                 primitive: Default::default(),
                 depth_stencil: None,
                 multisample: Default::default(),
-                multiview: None,
+                multiview_mask: None,
                 cache: None,
             })
         };
@@ -531,6 +527,7 @@ impl Renderer {
     ) {
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             color_attachments: &[Some(RenderPassColorAttachment {
+                depth_slice: None,
                 view,
                 resolve_target: None,
                 ops: Operations {

@@ -44,7 +44,7 @@ impl Dialog {
             events,
             ..Default::default()
         };
-        self.output = self.ctx.run(input, |ctx| self.editor.show(ctx));
+        self.output = self.ctx.run_ui(input, |ctx| self.editor.show(ctx));
     }
 
     // Target rendered labels instead of hard-coding coordinates. For repeated
@@ -97,7 +97,9 @@ fn font_size_arrows_and_page_reset() {
     let mut ui = Dialog::new();
     ui.click(tr!("settings-custom-font-size"));
     assert_eq!(ui.editor.draft.general.font_size, Some(11.));
-    ui.click("11.0 pt");
+    // DragValue paints the value and its suffix as separate text shapes.
+    assert!(ui.position(" pt").x > ui.position("11.0").x);
+    ui.click("11.0");
     ui.press(Key::ArrowUp);
     assert_eq!(ui.editor.draft.general.font_size, Some(11.5));
     ui.press(Key::ArrowDown);

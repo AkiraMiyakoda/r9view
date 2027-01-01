@@ -28,7 +28,14 @@ impl UiRenderer {
         ctx.set_fonts(fonts::definitions());
         Self {
             ctx,
-            renderer: egui_wgpu::Renderer::new(&gpu.device, format, None, 1, false),
+            renderer: egui_wgpu::Renderer::new(
+                &gpu.device,
+                format,
+                egui_wgpu::RendererOptions {
+                    dithering: false,
+                    ..Default::default()
+                },
+            ),
             format,
         }
     }
@@ -42,7 +49,7 @@ impl UiRenderer {
 
     pub(super) fn draw(
         &mut self, gpu: &Gpu, target: &Texture, encoder: &mut CommandEncoder, scale: f32, load: LoadOp<Color>,
-        show: impl FnMut(&egui::Context),
+        mut show: impl FnMut(&egui::Context),
     ) {
         let screen = ScreenDescriptor {
             size_in_pixels: [target.width(), target.height()],
@@ -60,7 +67,7 @@ impl UiRenderer {
             .get_mut(&egui::ViewportId::ROOT)
             .unwrap()
             .native_pixels_per_point = Some(screen.pixels_per_point);
-        let output = self.ctx.run(input, show);
+        let output = self.ctx.run_ui(input, |ui| show(ui.ctx()));
         let jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         for (id, delta) in &output.textures_delta.set {
             self.renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
@@ -75,6 +82,7 @@ impl UiRenderer {
         let mut pass = encoder
             .begin_render_pass(&RenderPassDescriptor {
                 color_attachments: &[Some(RenderPassColorAttachment {
+                    depth_slice: None,
                     view: &view,
                     resolve_target: None,
                     ops: Operations {
@@ -184,7 +192,10 @@ impl Renderer {
         slice.map_async(MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        d.poll(Maintain::WaitForSubmissionIndex(submission));
+        d.poll(PollType::Wait {
+            submission_index: Some(submission),
+            timeout: None,
+        })?;
         rx.recv()??;
         let mut pixels = Vec::with_capacity((width * height * 4) as usize);
         for row in slice.get_mapped_range().chunks_exact(stride as usize) {

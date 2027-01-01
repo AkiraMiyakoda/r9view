@@ -2,14 +2,14 @@
 name = "r9view"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.92"
 default-run = "r9view"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
-egui = "0.31"
-egui-wgpu = "0.31"
-egui-winit = "0.31"
+egui = "0.34"
+egui-wgpu = "0.34"
+egui-winit = { version = "0.34", default-features = false, features = ["clipboard", "links", "wayland", "x11"] }
 gif = "0.14"
 i18n-embed = { version = "0.16", features = ["desktop-requester", "fluent-system"] }
 i18n-embed-fl = "0.10"
@@ -24,7 +24,7 @@ rust-embed = { version = "8", features = ["debug-embed"] }
 scopeguard = "1.2"
 tempfile = "3.27"
 toml_edit = "0.25"
-wgpu = "24.0"
+wgpu = "29"
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 
 [build-dependencies]
@@ -33,12 +33,12 @@ cc = "1"
 pkg-config = "0.3"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ab_glyph = "0.2"
 arboard = "3.7"
 ashpd = { version = "0.14", features = ["file_chooser", "open_uri", "raw_handle", "settings", "wayland"] }
 futures-util = "0.3"
 percent-encoding = "2.3"
 rustix = { version = "1", features = ["fs", "pipe"] }
+skrifa = "0.40"
 smithay-client-toolkit = { version = "0.19", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 wayland-client = { version = "0.31", features = ["dlopen", "system"] }
@@ -48,3 +48,7 @@ x11rb = { version = "0.13", features = ["shape"] }
 [profile.release]
 strip = "symbols"
 lto = "thin"
+
+[patch.crates-io]
+# Use upstream's switch from basic-toml to toml until the next i18n-config release.
+i18n-config = { git = "https://github.com/kellpossible/cargo-i18n.git", rev = "2a16fbd4b35968f350966330770d600c17e4c7a8" }
