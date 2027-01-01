@@ -61,6 +61,7 @@ macro_rules! still {
 }
 
 still!(jpeg, "chart.jpg", "JPEG", false, 3);
+still!(cmyk_jpeg, "cmyk.jpg", "JPEG", false, 3);
 still!(progressive_jpeg, "progressive.jpg", "JPEG", false, 3);
 still!(png, "chart.png", "PNG", true, 0);
 still!(gif, "chart.gif", "GIF", false, 0);

@@ -36,7 +36,9 @@ Direct opens, navigation, prefetch and library file loads check the header befor
 
 ## File-backed still images
 
-JPEG uses a 64 KiB buffer. Short backward seeks during lookahead reuse buffered bytes. For both sequential and progressive JPEG, the viewer checks the frame budget after reading the headers, decodes directly to RGBA8 with `zune-jpeg` and applies EXIF orientation. Progressive decoding can require additional memory for coefficients.
+The system libjpeg-turbo decoder reads JPEG through a 64 KiB buffer on the original input. The viewer checks the frame budget after reading the header and before starting decompression. It requests RGBA8 scanlines directly, converting CMYK and YCCK rows in place. The first EXIF APP1 marker supplies orientation. The viewer applies it to the completed frame before display. Progressive decoding can require additional memory for coefficients.
+
+A missing end marker after the start of a scan is tolerated. Truncated files can produce a partial image. Input errors and fatal decoder errors fail the load. The C bridge handles libjpeg error jumps entirely within C. JPEG export continues to use the Rust `image` encoder.
 
 HEIC and HEIF use libheif with buffered read and seek callbacks on the same open file. A primary image takes precedence. For a sequence without a top-level image, decode only the first sample of the first visual track, ignoring edit lists. The decoder applies container transformations and returns interleaved RGBA8. The viewer checks dimensions before decoding and again when copying the rows, and converts premultiplied alpha to straight alpha. The single-frame pixel budget also applies to libheif's image size limit.
 
@@ -50,22 +52,17 @@ After identifying the SVG root, reject regular files larger than `memory.max_svg
 
 Pass the contiguous source buffer directly to usvg and release it after parsing, before rasterization. Keep the parsed tree for subsequent renders. The source limit is independent of the RGBA frame budget and does not bound XML parsing, tree storage or decoded embedded image memory.
 
-### Why the viewer uses zune-jpeg directly
+### JPEG decoder selection
 
-The viewer needs bounded input buffering for both baseline and progressive JPEG and an RGBA8 frame for display. Calling `zune-jpeg` directly retains the decoder used by `image` while allowing a seekable input and direct RGBA8 output. The incremental API in `libjpeg-turbo-rs` returned RGB for the baseline color sample, so the viewer also needed a separate RGBA conversion. Its whole-file API was fastest on that sample but required the complete encoded input.
+The system libjpeg-turbo library supports sequential input and RGBA scanlines through its libjpeg API. In a standalone comparison on a 3840 × 2160 baseline 4:2:0 image, it reduced median decode time by 17% over the previous `zune-jpeg` path. Progressive decode time was similar. The viewer still allocates the complete output frame.
 
-The following figures come from a standalone comparison of the four approaches. Each cell gives median decode time in milliseconds and median peak process RSS in MiB.
-
-| Input path | Baseline 4:2:0 | Progressive 4:2:0 |
+| Decoder | Baseline 4:2:0 | Progressive 4:2:0 |
 | --- | ---: | ---: |
-| Previous `image` 0.25.10 snapshot | 33.35 / 60.79 | 63.96 / 61.16 |
-| `zune-jpeg` 0.5.19 with buffered seeking | 22.61 / 34.91 | 54.25 / 60.30 |
-| `libjpeg-turbo-rs` 0.10.3 incremental | 37.33 / 58.61 | 63.99 / 58.54 |
-| `libjpeg-turbo-rs` 0.10.3 whole file | 17.87 / 35.80 | 54.58 / 47.54 |
+| Previous `zune-jpeg` 0.5.19 | 22.99 / 35.11 | 59.97 / 60.42 |
+| `zune-jpeg` 0.5.19 scanlines | 23.96 / 35.30 | 89.91 / 60.57 |
+| System libjpeg-turbo 2.1.5 scanlines | 19.05 / 34.94 | 60.13 / 58.43 |
 
-The benchmark used the lake screenshot upscaled to 3840 × 2160 and encoded at quality 92. It timed file open through oriented RGBA8 output, excluding rendering, over 11 warm-cache runs per case on one Intel Core Ultra 7 270K Plus core with Rust 1.89.0 release builds. These measurements describe the prototypes. The progressive sample showed little reduction in peak RSS.
-
-Two additional tests measured bytes returned by file reads, including repeated reads. With the progressive file padded to 128 MiB after the end marker, `zune-jpeg` read 1.06 MiB while the incremental turbo API read all 128 MiB. On a separate 10.5 MiB noise image, the default `BufReader` discarded buffered data during repeated lookahead seeks, resulting in 876.9 MiB of reads. A 64 KiB buffer with `seek_relative` reduced that to 10.69 MiB.
+Each cell gives median milliseconds from file open through oriented RGBA8 output and median process peak RSS in MiB. The benchmark used 11 warm-cache runs on one Intel Core Ultra 7 270K Plus core, Rust 1.89.0 release builds and the lake screenshot upscaled and encoded at quality 92. Results depend on the image. The system decoder was slower than the previous implementation for the CMYK sample.
 
 ## File-backed playback
 
@@ -116,4 +113,4 @@ Still-image accounting uses RGBA byte length. File-backed animation history and 
 
 APNG, WebP and AVIF supply a frame count. For GIF and JPEG XL without a complete initial index, start collecting frames without scanning ahead to count them. In both cases enforce the actual budget as each frame arrives. If any frame would exceed it, discard the partial cache and decode subsequent passes from the original input. A complete loop shares the decoded pixels with playback and history.
 
-**Implementation references** · [Detection](../src/formats/detect.rs) · [Format dispatch](../src/formats/mod.rs) · [ICO](../src/formats/ico.rs) · [APNG](../src/formats/apng.rs) · [AVIF](../src/formats/avif.rs) · [JPEG XL](../src/formats/jxl.rs) · [SVG](../src/formats/svg.rs) · [File input](../src/media/input.rs) · [Playback](../src/media/animation.rs) · [Decoder](../src/media/decoder.rs) · [Prefetch](../src/app/prefetch.rs)
+**Implementation references** · [Detection](../src/formats/detect.rs) · [Format dispatch](../src/formats/mod.rs) · [JPEG](../src/formats/jpeg.rs) · [JPEG C bridge](../src/formats/jpeg.c) · [ICO](../src/formats/ico.rs) · [APNG](../src/formats/apng.rs) · [AVIF](../src/formats/avif.rs) · [JPEG XL](../src/formats/jxl.rs) · [SVG](../src/formats/svg.rs) · [File input](../src/media/input.rs) · [Playback](../src/media/animation.rs) · [Decoder](../src/media/decoder.rs) · [Prefetch](../src/app/prefetch.rs)
