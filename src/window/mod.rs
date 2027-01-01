@@ -121,11 +121,9 @@ impl View {
     }
 
     pub(crate) async fn empty(window: InitialWindow) -> Result<Self> {
-        // The empty window follows live background changes.
-
-        let blank = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]));
+        let blank = image::RgbaImage::new(1, 1);
         let mut view = Self::new(window, None, Arc::new(blank), None, None).await?;
-        view.renderer.checkerboard.enabled = false;
+        view.renderer.empty = true;
         Ok(view)
     }
 

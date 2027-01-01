@@ -364,7 +364,6 @@ impl Settings {
         if c.view != *before || c.checkerboard != self.previous.checkerboard {
             view.renderer.background = c.view.background_color;
             view.renderer.checkerboard = c.checkerboard.clone();
-            view.renderer.checkerboard.enabled &= view.info.is_some();
             self.previous = c.clone();
             view.last = None;
             view.window.request_redraw();
@@ -375,7 +374,6 @@ impl Settings {
         view.renderer.scale_filters = self.initial;
         view.renderer.background = self.editor.original.view.background_color;
         view.renderer.checkerboard = self.editor.original.checkerboard.clone();
-        view.renderer.checkerboard.enabled &= view.info.is_some();
         view.last = None;
         view.window.request_redraw();
     }

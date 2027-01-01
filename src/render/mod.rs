@@ -151,6 +151,8 @@ pub struct Renderer {
     pub scale_filters: ScaleFilters,
     pub background: [u8; 3],
     pub checkerboard: crate::config::Checkerboard,
+    /// The transparent placeholder should show only the window background.
+    pub empty: bool,
     source: Texture,
     rows_dirty: bool,
     fade_pipeline: RenderPipeline,
@@ -357,6 +359,7 @@ impl Renderer {
             },
             background: config.view.background_color,
             checkerboard: config.checkerboard.clone(),
+            empty: false,
             source: texture,
             rows_dirty: false,
             fade: None,
@@ -633,9 +636,13 @@ impl Renderer {
         let board = &self.checkerboard;
         let rgb = |color| linear(color).map(|c| c as f32);
         let checker = |color| {
-            rgb(if board.enabled { color } else { self.background })
-                .into_iter()
-                .chain([0.])
+            rgb(if board.enabled && !self.empty {
+                color
+            } else {
+                self.background
+            })
+            .into_iter()
+            .chain([0.])
         };
         let words = [x, y, w as i32, h as i32, fx, fy, transpose, motion]
             .into_iter()

@@ -424,14 +424,19 @@ fn verify_formats(gpu: &Gpu) -> Result<()> {
 }
 
 fn verify_empty_window(gpu: &Gpu) -> Result<()> {
-    let black = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]));
-    let mut renderer = Renderer::new(gpu, &black, FORMAT)?;
+    let mut renderer = Renderer::new(gpu, &image::RgbaImage::new(1, 1), FORMAT)?;
+    renderer.empty = true;
     renderer.set_status_text((800, 624), 1., r9view::status::open_hint());
     for mode in [ViewMode::Fit, ViewMode::Actual] {
         let frame = capture(gpu, &mut renderer, mode, 800, 624)?;
         assert!(frame.rows().take(600).flatten().all(|p| p.0 == [0; 3]));
         assert!(frame.rows().skip(600).flatten().any(|p| p[0] > 150));
     }
+
+    renderer.replace_image(gpu, &image::RgbaImage::new(32, 16), FORMAT, false, None)?;
+    let transparent = capture(gpu, &mut renderer, ViewMode::Actual, 32, 16)?;
+    assert_eq!(transparent[(0, 0)].0, renderer.checkerboard.color1);
+    assert_eq!(transparent[(16, 0)].0, renderer.checkerboard.color2);
 
     let (media, info) = r9view::load_with_info("tests/fixtures/position.png")?;
     renderer.replace_image(gpu, &media.first, FORMAT, false, None)?;
