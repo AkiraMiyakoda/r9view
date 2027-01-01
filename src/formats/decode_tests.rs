@@ -281,3 +281,29 @@ fn grayscale_jpeg() {
 fn corrupt_jpeg() {
     assert!(decode([255, 216, 255, 224, 0].into(), Svg::intrinsic).is_err());
 }
+
+#[test]
+fn still_files_use_the_open_handle_and_match_byte_snapshots() -> Result<()> {
+    for fixture in [
+        "decode/chart.bmp",
+        "formats/multipage.tiff",
+        "formats/multi.ico",
+        "formats/oriented.png",
+        "formats/oriented.webp",
+    ] {
+        let path = std::path::Path::new("tests/fixtures").join(fixture);
+        let data = std::fs::read(&path)?;
+        let expected = crate::decode_with_info(&path, data.clone())?.0;
+        let dir = tempfile::tempdir()?;
+        let copy = dir.path().join("unknown.bin");
+        std::fs::write(&copy, data)?;
+        let (input, format) = read_image(&copy)?;
+        assert!(matches!(input, Input::File { .. }), "{fixture}");
+        std::fs::remove_file(&copy)?;
+        let media = decode_input(input, format, Svg::intrinsic)?;
+        assert!(media.animation.is_none());
+        assert_eq!(media.first, expected.first, "{fixture}");
+    }
+
+    Ok(())
+}

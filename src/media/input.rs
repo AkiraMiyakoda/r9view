@@ -57,7 +57,7 @@ impl Input {
             // Renames and unlinks change ctime, but leave these fields intact.
             let meta = file.metadata()?;
             if meta.len() != *len || meta.modified()? != *modified {
-                return Err(fl!(LOADER, "error-animation-changed").into());
+                return Err(fl!(LOADER, "error-input-changed").into());
             }
         }
 
@@ -104,12 +104,16 @@ impl Read for Reader {
 
 impl Seek for Reader {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        self.pos = match from {
-            SeekFrom::Start(pos) => Some(pos),
-            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
-            SeekFrom::End(delta) => self.input.len().checked_add_signed(delta),
-        }
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        self.pos = seek_position(self.pos, self.input.len(), from)?;
         Ok(self.pos)
     }
+}
+
+pub(crate) fn seek_position(pos: u64, length: u64, from: SeekFrom) -> io::Result<u64> {
+    match from {
+        SeekFrom::Start(pos) => Some(pos),
+        SeekFrom::Current(delta) => pos.checked_add_signed(delta),
+        SeekFrom::End(delta) => length.checked_add_signed(delta),
+    }
+    .ok_or_else(|| io::ErrorKind::InvalidInput.into())
 }

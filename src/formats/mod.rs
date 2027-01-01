@@ -9,9 +9,9 @@ mod avif;
 #[cfg(test)]
 mod decode_tests;
 mod detect;
+mod ico;
 mod jxl;
 mod svg;
-use std::io::Cursor;
 
 use detect::detect;
 pub(crate) use detect::read_image;
@@ -22,7 +22,6 @@ use image::ImageDecoder;
 use image::ImageFormat;
 use image::ImageReader;
 use image::RgbaImage;
-use image::codecs::ico::IcoDecoder;
 use image::metadata::Orientation;
 pub(crate) use svg::Svg;
 
@@ -114,7 +113,7 @@ pub(crate) enum Prepared {
 }
 
 pub(crate) fn prepare(input: Input, format: Format) -> Result<Prepared> {
-    let raster = |kind| still(ImageReader::with_format(Cursor::new(input.buffered()?), kind).into_decoder()?);
+    let raster = |kind| still(ImageReader::with_format(input.reader(), kind).into_decoder()?);
     let pixels = match format {
         Format::Jxl => jxl::decode(input.clone()),
         Format::Avif => avif::decode(input.clone()),
@@ -125,7 +124,7 @@ pub(crate) fn prepare(input: Input, format: Format) -> Result<Prepared> {
         Format::Jpeg => raster(ImageFormat::Jpeg),
         Format::Tiff => raster(ImageFormat::Tiff),
         Format::Bmp => raster(ImageFormat::Bmp),
-        Format::Ico => ico(input.buffered()?),
+        Format::Ico => ico::decode(&input),
         Format::Svg => return Ok(Prepared::Svg(Svg::parse(input.buffered()?)?)),
     };
     input.check()?;
@@ -232,26 +231,6 @@ fn oriented(pixels: RgbaImage, orientation: Orientation) -> RgbaImage {
     let mut image = DynamicImage::ImageRgba8(pixels);
     image.apply_orientation(orientation);
     image.into_rgba8()
-}
-
-fn ico(data: &[u8]) -> Result<Media> {
-    // image ranks bit depth first. Give it a one-entry directory instead.
-    let count = u16::from_le_bytes(data.get(4..6).ok_or("short ICO")?.try_into()?) as usize;
-    let entries = data.get(6..6 + 16 * count).ok_or("short ICO directory")?;
-    let size = |v: u8| if v == 0 { 256 } else { u32::from(v) };
-    let entry = entries
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .max_by_key(|e| (size(e[0]) * size(e[1]), u16::from_le_bytes([e[6], e[7]])))
-        .ok_or("empty ICO")?;
-    let offset = u32::from_le_bytes(entry[12..16].try_into()?) as usize;
-    let len = u32::from_le_bytes(entry[8..12].try_into()?) as usize;
-    let body = data
-        .get(offset..offset.saturating_add(len))
-        .ok_or("short ICO payload")?;
-    let single = [b"\0\0\x01\0\x01\0".as_slice(), &entry[..12], &22u32.to_le_bytes(), body].concat();
-    still(IcoDecoder::new(Cursor::new(single))?)
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ Direct opens, navigation, prefetch and library file loads check the header befor
 
 1. Read up to 16 bytes. This covers the fixed raster signatures and the extended ISO base media box header. Reject unknown data immediately unless it could start an XML document or contains an initial `ftyp` box.
 2. For possible SVG, inspect at most the first 64 KiB. For `ftyp`, check the major and compatible brands within the declared box, skipping the minor version. Boxes larger than 64 KiB require a seekable input. Check their length against the file size and scan additional brands in blocks of at most 64 KiB. A non-image box can require scanning the entire box.
-3. For GIF, PNG, WebP, AVIF and JPEG XL in regular files with a known positive size, pass the open file to the decoder. Other inputs use a complete byte snapshot after the probe succeeds. The library also accepts caller-supplied snapshots. A supported signature alone does not guarantee a valid image.
+3. For BMP, TIFF, ICO, GIF, PNG, WebP, AVIF and JPEG XL in regular files with a known positive size, pass the open file to the decoder. Other inputs use a complete byte snapshot after the probe succeeds. The library also accepts caller-supplied snapshots. A supported signature alone does not guarantee a valid image.
 
 | Detected format | Recognized suffixes | Selection and decoding |
 | --- | --- | --- |
@@ -33,6 +33,12 @@ Direct opens, navigation, prefetch and library file loads check the header befor
 - The viewer operates on 8-bit RGBA frames. The common still-image path applies decoder orientation before RGBA conversion. The EXIF fallback handles a retained `Exif\0\0` prefix. AVIF applies clean-aperture cropping after RGB conversion, then counterclockwise quarter turns and mirroring. These source transforms define the baseline for user edits.
 - APNG normalizes samples, including 16-bit samples, to eight bits before composing patches. A standalone default image is skipped. Source blending replaces pixels and Over blends with the canvas. Disposal keeps the result, clears the affected patch to transparent or restores the preceding canvas. A zero delay denominator means 100.
 - Each requested RGBA8 canvas must have positive dimensions and fit the single-frame budget. For example, 16,384 × 8,192 pixels consume exactly 512 MiB. Delta frames count at full canvas size. Native decoder allocation checks and GPU texture limits apply separately.
+
+## File-backed still images
+
+PNG, BMP, TIFF and WebP use buffered reads and can seek to the required metadata and pixel data. ICO scans the directory one entry at a time and presents the chosen entry as a single-icon file. Reads stay within the selected PNG or bitmap payload, including any bitmap transparency mask. An entry extending beyond the file is an error.
+
+The viewer releases the file after decoding a still. This avoids a separate whole-file input buffer. A codec may still read the entire file, and the viewer needs the full decoded image for display. JPEG, HEIC, HEIF and SVG still use encoded byte snapshots.
 
 ## File-backed playback
 
@@ -83,4 +89,4 @@ Still-image accounting uses RGBA byte length. File-backed animation history and 
 
 APNG, WebP and AVIF supply a frame count. For GIF and JPEG XL without a complete initial index, start collecting frames without scanning ahead to count them. In both cases enforce the actual budget as each frame arrives. If any frame would exceed it, discard the partial cache and decode subsequent passes from the original input. A complete loop shares the decoded pixels with playback and history.
 
-**Implementation references** · [Detection](../src/formats/detect.rs) · [Format dispatch](../src/formats/mod.rs) · [APNG](../src/formats/apng.rs) · [AVIF](../src/formats/avif.rs) · [JPEG XL](../src/formats/jxl.rs) · [SVG](../src/formats/svg.rs) · [File input](../src/media/input.rs) · [Playback](../src/media/animation.rs) · [Decoder](../src/media/decoder.rs) · [Prefetch](../src/app/prefetch.rs)
+**Implementation references** · [Detection](../src/formats/detect.rs) · [Format dispatch](../src/formats/mod.rs) · [ICO](../src/formats/ico.rs) · [APNG](../src/formats/apng.rs) · [AVIF](../src/formats/avif.rs) · [JPEG XL](../src/formats/jxl.rs) · [SVG](../src/formats/svg.rs) · [File input](../src/media/input.rs) · [Playback](../src/media/animation.rs) · [Decoder](../src/media/decoder.rs) · [Prefetch](../src/app/prefetch.rs)
