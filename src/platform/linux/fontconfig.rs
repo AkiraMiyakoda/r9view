@@ -7,10 +7,12 @@ use std::collections::BTreeSet;
 use std::process::Command;
 use std::sync::Arc;
 
-use ab_glyph::Font;
-use ab_glyph::FontRef;
 use egui::FontData;
 use egui::FontDefinitions;
+use skrifa::FontRef;
+use skrifa::MetadataProvider;
+use skrifa::instance::LocationRef;
+use skrifa::instance::Size;
 
 // FcCharSet is a space-separated list of hexadecimal codepoints and ranges.
 fn intersects(charset: &str, missing: &BTreeSet<u32>) -> bool {
@@ -24,19 +26,16 @@ fn intersects(charset: &str, missing: &BTreeSet<u32>) -> bool {
 }
 
 fn baseline_offset(face: &FontRef<'_>, primary: &mut Option<f32>) -> f32 {
-    let Some(em) = face.units_per_em() else { return 0. };
-    let height = face.height_unscaled();
-    if height <= 0. {
+    let metrics = face.metrics(Size::unscaled(), LocationRef::default());
+    let em = f32::from(metrics.units_per_em);
+    if em == 0. {
         return 0.;
     }
 
-    // egui centers each fallback's line box in the primary font's line box.
-    // Compare baselines relative to those centers in em, then convert the
-    // difference to a fraction of the fallback's scaled height for FontTweak.
-    let center = (height + face.line_gap_unscaled()) * 0.5;
-    let baseline = (face.ascent_unscaled() - center) / em;
-    let target = *primary.get_or_insert(baseline);
-    (target - baseline) * em / height
+    // egui centers each fallback line box. FontTweak offsets are in em.
+    let height = metrics.ascent - metrics.descent + metrics.leading;
+    let baseline = (metrics.ascent - height * 0.5) / em;
+    *primary.get_or_insert(baseline) - baseline
 }
 
 pub(crate) fn resolve(
@@ -58,6 +57,7 @@ pub(crate) fn resolve(
     }
 
     let mut primary_baseline = None;
+    let mut needs_japanese_fallback = false;
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let mut fields = line.splitn(3, '\t');
         let (Some(path), Some(index), Some(charset)) = (fields.next(), fields.next(), fields.next()) else {
@@ -79,20 +79,31 @@ pub(crate) fn resolve(
             fonts.font_data.insert(name.clone(), data.into());
         }
         let data = fonts.font_data.get_mut(&name).unwrap();
-        let Ok(face) = FontRef::try_from_slice_and_index(&data.font, index) else {
+        let Ok(face) = FontRef::from_index(&data.font, index) else {
             fonts.font_data.remove(&name);
             continue;
         };
         let before = missing.len();
-        missing.retain(|&code| char::from_u32(code).is_none_or(|c| face.glyph_id(c).0 == 0));
+        let cmap = face.charmap();
+        missing.retain(|&code| cmap.map(code).is_none_or(|id| id.to_u32() == 0));
         if missing.len() < before {
-            let offset = baseline_offset(&face, &mut primary_baseline);
+            let has_kana = cmap.map('あ').is_some();
+            if names.is_empty() {
+                needs_japanese_fallback = !has_kana && cmap.map('A').is_some();
+            }
+
+            let mut tweak = data.tweak.clone();
+            tweak.y_offset_factor = baseline_offset(&face, &mut primary_baseline);
+            // A shared alphabetic baseline leaves Japanese fallback glyphs
+            // slightly low next to Latin text. Lift them in logical points
+            // so the correction does not grow with the heading size.
+            tweak.y_offset = if needs_japanese_fallback && has_kana { -0.5 } else { 0. };
             if !cached {
-                Arc::make_mut(data).tweak.baseline_offset_factor = offset;
-            } else if data.tweak.baseline_offset_factor != offset {
+                Arc::make_mut(data).tweak = tweak;
+            } else if data.tweak != tweak {
                 // Regular and bold can share a fallback but have different baselines.
                 let mut adjusted = data.as_ref().clone();
-                adjusted.tweak.baseline_offset_factor = offset;
+                adjusted.tweak = tweak;
                 name.push_str(weight);
                 fonts.font_data.insert(name.clone(), adjusted.into());
             }

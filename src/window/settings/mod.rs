@@ -183,7 +183,7 @@ impl Editor {
         }
     }
 
-    fn show(&mut self, ctx: &egui::Context) {
+    fn show(&mut self, root: &mut egui::Ui) {
         let titles = [
             tr!("settings-general"),
             tr!("settings-display"),
@@ -191,24 +191,24 @@ impl Editor {
             tr!("settings-key-bindings"),
             tr!("settings-advanced"),
         ];
-        let p = style::palette(ctx.style().visuals.dark_mode);
-        let compact = ctx.screen_rect().width() < 550.;
-        egui::TopBottomPanel::bottom("buttons")
+        let p = style::palette(root.visuals().dark_mode);
+        let compact = root.available_width() < 550.;
+        egui::Panel::bottom("buttons")
             .frame(
                 egui::Frame::new()
                     .fill(p.surface)
                     .inner_margin(egui::Margin::symmetric(18, 12)),
             )
-            .show(ctx, |ui| self.footer(ui));
-        egui::SidePanel::left("categories")
-            .exact_width(if compact { 58. } else { 174. })
+            .show_inside(root, |ui| self.footer(ui));
+        egui::Panel::left("categories")
+            .exact_size(if compact { 58. } else { 174. })
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(p.rail)
                     .inner_margin(egui::Margin::symmetric(10, 14)),
             )
-            .show(ctx, |ui| {
+            .show_inside(root, |ui| {
                 let selected = egui::ScrollArea::vertical()
                     .id_salt("sidebar")
                     .show(ui, |ui| style::sidebar(ui, &titles, self.page))
@@ -224,7 +224,7 @@ impl Editor {
                     .fill(p.canvas)
                     .inner_margin(egui::Margin::symmetric(if compact { 10 } else { 22 }, 16)),
             )
-            .show(ctx, |ui| {
+            .show_inside(root, |ui| {
                 ui.heading(style::bold(titles[self.page], 23.));
                 let hint = match self.page {
                     0 => tr!("settings-font-preview"),
@@ -299,7 +299,14 @@ impl Settings {
             Some(view.renderer.theme),
             None,
         );
-        let painter = egui_wgpu::Renderer::new(&view.gpu.device, config.format, None, 1, false);
+        let painter = egui_wgpu::Renderer::new(
+            &view.gpu.device,
+            config.format,
+            egui_wgpu::RendererOptions {
+                dithering: false,
+                ..Default::default()
+            },
+        );
         let editor = Editor::new(defaults, page);
 
         window.request_redraw();
@@ -395,6 +402,7 @@ impl Settings {
                 self.editor.close();
                 self.window.request_redraw();
             }
+            WindowEvent::Occluded(false) => self.window.request_redraw(),
             WindowEvent::RedrawRequested => {
                 self.repaint_at = None;
                 self.draw(view)?;
@@ -436,17 +444,12 @@ impl Settings {
             self.config.height = size.height;
             self.surface.configure(&gpu.device, &self.config);
         }
-        let frame = match self.surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Timeout) => {
-                self.config.width = 0;
-                self.window.request_redraw();
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
+        let Some(frame) = super::acquire_frame(&view.instance, &self.window, &mut self.surface, &mut self.config)?
+        else {
+            return Ok(());
         };
         let input = self.input.take_egui_input(&self.window);
-        let output = self.ctx.run(input, |ctx| self.editor.show(ctx));
+        let output = self.ctx.run_ui(input, |ctx| self.editor.show(ctx));
         self.repaint_at = repaint_deadline(Instant::now(), &output);
         self.input.handle_platform_output(&self.window, output.platform_output);
         let screen = egui_wgpu::ScreenDescriptor {
@@ -466,6 +469,7 @@ impl Settings {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        depth_slice: None,
                         view: &target,
                         resolve_target: None,
                         ops: wgpu::Operations {
@@ -510,10 +514,10 @@ mod tests {
 
         let ctx = egui::Context::default();
         let now = Instant::now();
-        let frame = |delay| ctx.run(Default::default(), |ctx| ctx.request_repaint_after(delay));
+        let frame = |delay| ctx.run_ui(Default::default(), |ui| ui.ctx().request_repaint_after(delay));
         assert_eq!(repaint_deadline(now, &frame(Duration::ZERO)), Some(now));
         let _ = frame(Duration::MAX);
-        let idle = ctx.run(Default::default(), |_| {});
+        let idle = ctx.run_ui(Default::default(), |_| {});
         assert_eq!(repaint_deadline(now, &idle), None);
         let later = repaint_deadline(now, &frame(Duration::from_secs(1))).unwrap();
         assert!(later > now && later <= now + Duration::from_secs(1));
@@ -559,7 +563,7 @@ mod tests {
         for page in 0..5 {
             editor.page = page;
             assert!(!editor.can_reset());
-            let output = ctx.run(
+            let output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(720., 520.))),
                     ..Default::default()

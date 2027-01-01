@@ -120,22 +120,42 @@ mod tests {
     fn system_font_with_japanese_fallback() {
         let fonts = Fonts::load("sans-serif", 16.);
         let ctx = egui::Context::default();
-        ctx.set_fonts(fonts.definitions);
-        let _ = ctx.run(Default::default(), |ctx| {
+        ctx.set_fonts(fonts.definitions.clone());
+        let _ = ctx.run_ui(Default::default(), |ctx| {
             for family in [FontFamily::Proportional, bold()] {
                 for size in [16., 22., 36.] {
                     let id = egui::FontId::new(size, family.clone());
                     let text = "保存後に r9view を再起動";
-                    let galley = ctx.fonts(|f| {
+                    let galley = ctx.fonts_mut(|f| {
                         assert!(f.has_glyphs(&id, text));
                         f.layout_no_wrap(text.into(), id, egui::Color32::BLACK)
                     });
                     let glyphs = &galley.rows[0].glyphs;
-                    let baseline = glyphs[0].pos.y;
-                    for glyph in glyphs {
-                        // Allow for rounding to physical pixels.
-                        assert!((glyph.pos.y - baseline).abs() <= 1., "{family:?} {size} {}", glyph.chr);
-                    }
+                    // egui applies the face offset when rasterizing, after layout.
+                    ctx.fonts_mut(|f| {
+                        let mut font = f.fonts.font(&family);
+                        let faces = font.characters();
+                        let latin = &faces[&'A'][0];
+                        let kana = &faces[&'あ'][0];
+                        assert_eq!(fonts.definitions.font_data[latin].tweak.y_offset, 0.);
+                        let lift = fonts.definitions.font_data[kana].tweak.y_offset;
+                        assert_eq!(lift, if latin == kana { 0. } else { -0.5 });
+
+                        // Check the shared baseline independently of the optical lift.
+                        let baseline = |glyph: &egui::epaint::text::Glyph| {
+                            let name = &faces[&glyph.chr][0];
+                            let tweak = &fonts.definitions.font_data[name].tweak;
+                            glyph.pos.y + size * tweak.y_offset_factor
+                        };
+                        for glyph in glyphs {
+                            // Allow for rounding to physical pixels.
+                            assert!(
+                                (baseline(glyph) - baseline(&glyphs[0])).abs() <= 1.,
+                                "{family:?} {size} {}",
+                                glyph.chr
+                            );
+                        }
+                    });
                 }
             }
         });

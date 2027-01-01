@@ -129,7 +129,9 @@ mod tests {
                 .get_mut(&egui::ViewportId::ROOT)
                 .unwrap()
                 .native_pixels_per_point = Some(scale);
-            let output = ctx.run(input, |ctx| toast.show(&ctx.layer_painter(egui::LayerId::background())));
+            let output = ctx.run_ui(input, |ui| {
+                toast.show(&ui.ctx().layer_painter(egui::LayerId::background()))
+            });
             if w == 1 {
                 assert!(toast.layout.is_none());
                 continue;

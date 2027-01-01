@@ -828,10 +828,10 @@ impl ApplicationHandler<Message> for App {
             .as_mut()
             .and_then(window::settings::Settings::next_repaint);
         let poll = interval.map(|delay| Instant::now() + delay);
-        if let Some(poll) = poll.into_iter().chain(repaint).min() {
-            if !matches!(flow, ControlFlow::WaitUntil(t) if t < poll) {
-                flow = ControlFlow::WaitUntil(poll);
-            }
+        if let Some(poll) = poll.into_iter().chain(repaint).min()
+            && !matches!(flow, ControlFlow::WaitUntil(t) if t < poll)
+        {
+            flow = ControlFlow::WaitUntil(poll);
         }
         events.set_control_flow(flow);
     }
@@ -1056,7 +1056,7 @@ mod tests {
             renderer.draw(&gpu, &target, ViewMode::Fit);
             decoder.request_next()?;
             decoder.shutdown();
-            gpu.device.poll(wgpu::Maintain::Wait);
+            gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
             drop(renderer);
             drop(target);
             drop(gpu);

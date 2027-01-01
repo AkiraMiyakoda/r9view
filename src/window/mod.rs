@@ -98,6 +98,34 @@ impl InitialWindow {
     }
 }
 
+// Both windows configure the surface on a size change. Invalidate its
+// width to request reconfiguration on the next drawable frame.
+fn acquire_frame(
+    instance: &wgpu::Instance, window: &Arc<Window>, surface: &mut wgpu::Surface<'static>,
+    config: &mut wgpu::SurfaceConfiguration,
+) -> Result<Option<wgpu::SurfaceTexture>> {
+    use wgpu::CurrentSurfaceTexture as Frame;
+
+    let frame = match surface.get_current_texture() {
+        Frame::Success(frame) => return Ok(Some(frame)),
+        Frame::Occluded => return Ok(None),
+        Frame::Timeout => {
+            window.request_redraw();
+            return Ok(None);
+        }
+        Frame::Validation => return Err("surface validation failed".into()),
+        Frame::Lost => {
+            *surface = instance.create_surface(window.clone())?;
+            None
+        }
+        Frame::Outdated => None,
+        Frame::Suboptimal(frame) => Some(frame),
+    };
+    config.width = 0;
+    window.request_redraw();
+    Ok(frame)
+}
+
 #[derive(Default)]
 struct LoadingStatus {
     text: Option<String>,
@@ -271,7 +299,9 @@ impl View {
         self.state.save();
         // The Vulkan surface must go away while both the native display
         // (owned by winit) and the window are still available.
-        self.gpu.device.poll(wgpu::Maintain::Wait);
+        if let Err(e) = self.gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
+            eprintln!("shutdown: GPU wait failed: {e}");
+        }
         eprintln!("shutdown: GPU work complete");
         drop(self.renderer);
         drop(self.surface);
@@ -483,15 +513,8 @@ impl View {
             self.surface.configure(&self.gpu.device, &self.config);
             self.configured = true;
         }
-        let frame = match self.surface.get_current_texture() {
-            Ok(frame) => frame,
-            Err(e @ (wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated | wgpu::SurfaceError::Timeout)) => {
-                eprintln!("surface: {e}");
-                self.configured = false;
-                self.window.request_redraw();
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
+        let Some(frame) = acquire_frame(&self.instance, &self.window, &mut self.surface, &mut self.config)? else {
+            return Ok(());
         };
         if let Some((_, decoder)) = source
             && let Some(playback) = &mut self.playback

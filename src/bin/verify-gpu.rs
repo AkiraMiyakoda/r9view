@@ -67,7 +67,7 @@ fn capture_with_menu(
     let slice = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(MapMode::Read, move |res| tx.send(res).unwrap());
-    d.poll(Maintain::Wait);
+    d.poll(PollType::wait_indefinitely())?;
     rx.recv()??;
     let bytes = slice.get_mapped_range();
     Ok(image::RgbImage::from_fn(width, height, |x, y| {

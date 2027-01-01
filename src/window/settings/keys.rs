@@ -220,7 +220,7 @@ impl Keys {
     }
 
     fn prompt(&mut self, ui: &egui::Ui, action: Action, add: &egui::Response) {
-        let viewport = ui.clip_rect().intersect(ui.ctx().screen_rect());
+        let viewport = ui.clip_rect().intersect(ui.ctx().content_rect());
         if !viewport.intersects(add.rect) {
             self.cancel_capture();
             return;
@@ -310,6 +310,7 @@ mod tests {
             egui::Event::PointerMoved(ui.position(tr!("settings-search-actions-or-shortcuts"))),
             egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Page,
+                phase: egui::TouchPhase::Move,
                 delta: egui::vec2(0., -10.),
                 modifiers: Default::default(),
             },

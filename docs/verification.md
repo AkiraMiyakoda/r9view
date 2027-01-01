@@ -4,12 +4,15 @@
 
 ## Automated checks
 
-Run from the repository root with the minimum Rust version in [Cargo.toml](../Cargo.toml). The initial specification uses Rust 1.89.0.
+Run from the repository root with [the minimum supported Rust version](../Cargo.toml), currently 1.92.0.
 
 ```sh
-cargo +1.89.0 check --locked --all-targets
-cargo +1.89.0 test --locked
+cargo +1.92.0 check --locked --all-targets
+cargo +1.92.0 clippy --locked --all-targets -- -D warnings
+cargo +1.92.0 test --locked
 ```
+
+With `cargo-audit` installed, run `cargo audit --deny warnings` against the checked-in lockfile. The [Cargo manifest](../Cargo.toml) pins `i18n-config` to an [upstream revision](https://github.com/kellpossible/cargo-i18n/tree/2a16fbd4b35968f350966330770d600c17e4c7a8/i18n-config) that uses `toml` and still supports the published translation macros. A clean build needs access to that Git repository. Remove the patch when compatible crates.io releases use `toml`, then recheck the catalogs and audit results.
 
 | Behavior | Where to check |
 | --- | --- |
@@ -24,7 +27,7 @@ cargo +1.89.0 test --locked
 Two additional tests require a wgpu adapter and a Japanese system font respectively. Run them explicitly on a suitable host.
 
 ```sh
-cargo +1.89.0 test --locked -- --ignored
+cargo +1.92.0 test --locked -- --ignored
 ```
 
 ## Offscreen rendering
@@ -33,8 +36,8 @@ The [GPU verifier](../src/bin/verify-gpu.rs) renders into textures and reads the
 
 ```sh
 mkdir -p results
-cargo +1.89.0 run --locked --bin verify-gpu
-cargo +1.89.0 run --locked --bin compare -- tests/fixtures/position.png results/position-buffer.png 144 44
+cargo +1.92.0 run --locked --bin verify-gpu
+cargo +1.92.0 run --locked --bin compare -- tests/fixtures/position.png results/position-buffer.png 144 44
 ```
 
 - For actual size, the full frame must match the reference, including margins and clipped edges. At 800 × 600 the 512 × 512 position fixture starts at (144, 44). The [comparison tool](../src/bin/compare.rs) must report 262,144 compared pixels and zero mismatches.
@@ -46,7 +49,7 @@ cargo +1.89.0 run --locked --bin compare -- tests/fixtures/position.png results/
 Use a temporary folder with disposable files and a separate configuration and state directory. For example, after building the viewer, run the following in a fresh shell. Keep that shell for subsequent launches.
 
 ```sh
-cargo +1.89.0 build --locked --bin r9view
+cargo +1.92.0 build --locked --bin r9view
 work=$(mktemp -d) || exit 1
 export XDG_CONFIG_HOME="$work/config" XDG_STATE_HOME="$work/state"
 mkdir "$work/images"

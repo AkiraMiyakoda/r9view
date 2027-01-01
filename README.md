@@ -12,7 +12,7 @@ The interface supports English and Japanese and follows your desktop language by
 
 ## Build and run
 
-You'll need Rust 1.89 or newer with Cargo, a Wayland or X11 session, and a graphics driver that supports an 8-bit sRGB surface. r9view uses wgpu for rendering and XDG Desktop Portal for file dialogs.
+You'll need Rust 1.92 or newer with Cargo, a Wayland or X11 session, and a graphics driver that supports an 8-bit sRGB surface. r9view uses wgpu for rendering and XDG Desktop Portal for file dialogs.
 
 The release build has been verified on Ubuntu 26.04.1 LTS (x86-64). On Ubuntu, install the build dependencies and desktop libraries:
 

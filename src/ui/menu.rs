@@ -225,6 +225,7 @@ fn icon_image(icon: Icon, size: u32) -> egui::ColorImage {
     // A white mask lets egui tint the same texture for every theme and button state.
     egui::ColorImage {
         size: [size as usize; 2],
+        source_size: egui::Vec2::splat(size as f32),
         pixels: pixmap
             .pixels()
             .iter()
