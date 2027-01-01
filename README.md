@@ -17,13 +17,13 @@ You'll need Rust 1.89 or newer with Cargo, a Wayland or X11 session, and a graph
 The release build has been verified on Ubuntu 26.04.1 LTS (x86-64). On Ubuntu, install the build dependencies and desktop libraries:
 
 ```sh
-sudo apt install build-essential pkg-config cmake meson ninja-build nasm \
+sudo apt install build-essential pkg-config clang libclang-dev libavif-dev \
   libfontconfig1-dev libfreetype-dev libwayland-dev libxkbcommon-dev \
   libx11-6 libxcb1 libxcursor1 libxi6 libxrandr2 libxkbcommon-x11-0 \
   libvulkan1 xdg-desktop-portal
 ```
 
-Use the Vulkan driver and portal backend for your system. For example, many Intel and AMD systems use `mesa-vulkan-drivers`, and `xdg-desktop-portal-gtk` provides a GTK file chooser. Cargo builds libavif and dav1d from source.
+Use the Vulkan driver and portal backend for your system. For example, many Intel and AMD systems use `mesa-vulkan-drivers`, and `xdg-desktop-portal-gtk` provides a GTK file chooser. The build uses pkg-config and libclang to generate bindings for the system libavif (1.3 or newer). AVIF decoding requires libavif built with dav1d support. Ubuntu provides both shared libraries through the dependencies of libavif-dev.
 
 From the repository root, build r9view and open the sample photo:
 
