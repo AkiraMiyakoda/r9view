@@ -7,6 +7,8 @@
 use std::path::Path;
 
 use egui::Painter;
+use egui::TextFormat;
+use egui::text::LayoutJob;
 use i18n_embed_fl::fl;
 use winit::window::Theme;
 
@@ -59,7 +61,13 @@ impl Info {
         }
     }
 
-    pub fn text(&self, (w, h): (u32, u32), (cw, ch): (u32, u32), mode: ViewMode, filter: Option<Filter>) -> String {
+    pub fn text(&self, size: (u32, u32), content: (u32, u32), mode: ViewMode, filter: Option<Filter>) -> String {
+        self.fields(size, content, mode, filter).join(" | ")
+    }
+
+    pub(crate) fn fields(
+        &self, (w, h): (u32, u32), (cw, ch): (u32, u32), mode: ViewMode, filter: Option<Filter>,
+    ) -> Vec<String> {
         let zoom = 100. * mode.factor((cw, ch), (w, h));
         let mut label = if self.animated {
             fl!(LOADER, "status-animated", format = self.format.name())
@@ -74,11 +82,19 @@ impl Info {
                 extension = extension.as_str()
             );
         }
+
+        let mut fields = Vec::with_capacity(6);
         if let Some((current, total)) = self.position {
-            label = format!("{current} / {total} | {label}");
+            fields.push(format!("{current} / {total}"));
         }
-        let filter = filter.map_or_else(String::new, |f| format!(" | {f}"));
-        format!("{label} | {w} × {h} px | {zoom:.2}%{filter} | {}", self.size)
+
+        fields.extend([label, format!("{w} × {h} px"), format!("{zoom:.2}%")]);
+        if let Some(filter) = filter {
+            fields.push(filter.to_string());
+        }
+
+        fields.push(self.size.clone());
+        fields
     }
 }
 
@@ -115,7 +131,7 @@ pub(crate) struct Status {
     pub surface: (u32, u32),
     pub y: u32,
     pub scale: f32,
-    pub text: String,
+    pub fields: Vec<String>,
 }
 
 impl Status {
@@ -125,19 +141,48 @@ impl Status {
         let painter = painter.with_clip_rect(rect);
         let colors = paint::palette(theme);
         painter.rect_filled(rect, 0, colors.status);
-        painter.text(
-            rect.left_center() + egui::vec2(10., 0.),
-            egui::Align2::LEFT_CENTER,
-            &self.text,
-            egui::FontId::proportional(13. * crate::fonts::scale()),
-            colors.status_text,
-        );
+        let galley = painter.layout_job(layout(&self.fields, &colors));
+        let pos = rect.left_center() + egui::vec2(10., 0.);
+        let bounds = egui::Align2::LEFT_CENTER.anchor_size(pos, galley.size());
+        painter.galley(bounds.min, galley, colors.status_text);
     }
+}
+
+fn layout(fields: &[String], colors: &paint::Palette) -> LayoutJob {
+    let font = egui::FontId::proportional(13. * crate::fonts::scale());
+    let mut job = LayoutJob::default();
+    for (index, field) in fields.iter().enumerate() {
+        if index > 0 {
+            job.append(" | ", 0., TextFormat::simple(font.clone(), colors.status_separator));
+        }
+
+        job.append(field, 0., TextFormat::simple(font.clone(), colors.status_text));
+    }
+    job
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_field_separators_use_the_divider_color() {
+        for theme in [Theme::Dark, Theme::Light] {
+            let colors = paint::palette(theme);
+            let fields = ["1 / 2".into(), "Loading".into(), "a | b.png".into()];
+            let job = layout(&fields, &colors);
+            assert_eq!(job.text, fields.join(" | "));
+            assert_eq!(job.sections.len(), 5);
+            for (index, section) in job.sections.iter().enumerate() {
+                let expected = if index % 2 == 0 {
+                    colors.status_text
+                } else {
+                    colors.status_separator
+                };
+                assert_eq!(section.format.color, expected);
+            }
+        }
+    }
 
     #[test]
     fn loading_shows_only_the_target_position_label_and_basename() {
