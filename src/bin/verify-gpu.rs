@@ -1004,7 +1004,17 @@ fn verify_crossfade(gpu: &Gpu) -> Result<()> {
     let resized = capture(gpu, &mut r, mode, 5, 1)?;
     assert!(!r.advance_fade(middle));
     assert_eq!(resized.get_pixel(2, 0).0, [0, 0, 255]);
-    println!("crossfade interrupted=continuous resize=complete");
+    // Rapid navigation finishes the blend while the next image is loading.
+    r.replace_image(gpu, &red, FORMAT, false, transition)?;
+    assert!(r.advance_fade(start));
+    assert!(r.advance_fade(middle));
+    assert!(r.finish_transition());
+    assert!(!r.advance_fade(middle));
+    assert_eq!(capture(gpu, &mut r, mode, 3, 1)?.get_pixel(1, 0).0, [255, 0, 0]);
+    r.replace_image(gpu, &blue, FORMAT, false, None)?;
+    assert!(!r.advance_fade(middle));
+    assert!(capture(gpu, &mut r, mode, 3, 1)?.pixels().all(|p| p.0 == [0, 0, 255]));
+    println!("crossfade interrupted=continuous resize=complete rapid=instant");
     Ok(())
 }
 
