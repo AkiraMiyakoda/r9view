@@ -41,6 +41,24 @@ cargo build --release --locked --bin r9view
 
 **Try the filters.** Press **Ctrl+3** to zoom to 300%, then drag the image until you can see the trees along the shoreline. Press **N** to cycle through filters. The status bar shows the zoom level and active filter. Right-click and choose **Upscale filter** to select one directly.
 
+### Build with static JPEG decoding
+
+Set `LIBJPEG_STATIC=1` to link the development package's `libjpeg.a` into
+r9view. This avoids requiring the same libjpeg shared library on Ubuntu
+and Debian. Ubuntu's `libjpeg-turbo8-dev` includes the archive.
+
+```sh
+export LIBJPEG_STATIC=1
+cargo build --release --locked --bin r9view
+cargo test --locked
+```
+
+Unset `LIBJPEG_STATIC` to restore dynamic linking. The static JPEG, AVIF
+and HEIF options can be used together. When distributing a static JPEG
+build, include the package's copyright notices and this acknowledgment.
+
+This software is based in part on the work of the Independent JPEG Group.
+
 ### Build with static AVIF decoding
 
 For distribution builds, replace `libavif-dev` with the following steps.

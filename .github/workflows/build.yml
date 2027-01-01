@@ -24,14 +24,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
-      - name: Build with static AVIF decoding
+      - name: Build with static AVIF and JPEG decoding
         run: |
           sudo apt-get install -y --no-install-recommends cmake meson ninja-build nasm
           tools/build-avif.sh "$RUNNER_TEMP/avif"
           export PKG_CONFIG_PATH="$RUNNER_TEMP/avif/lib/pkgconfig"
-          export LIBAVIF_STATIC=1
+          export LIBAVIF_STATIC=1 LIBJPEG_STATIC=1
           cargo build --locked --release --bin r9view
           readelf -d target/release/r9view > "$RUNNER_TEMP/dynamic.txt"
-          if grep -E "NEEDED.*lib(avif|dav1d)\.so" "$RUNNER_TEMP/dynamic.txt"; then
+          if grep -E "NEEDED.*lib(avif|dav1d|jpeg)\.so" "$RUNNER_TEMP/dynamic.txt"; then
             exit 1
           fi

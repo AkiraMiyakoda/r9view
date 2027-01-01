@@ -6,9 +6,11 @@
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=LIBJPEG_STATIC");
+    let static_jpeg = std::env::var_os("LIBJPEG_STATIC").is_some();
     let jpeg = pkg_config::Config::new()
         .cargo_metadata(false)
-        .statik(false)
+        .statik(static_jpeg)
         .probe("libjpeg")
         .expect("install libjpeg-turbo development files");
     println!("cargo:rerun-if-changed=src/formats/jpeg.c");
@@ -16,13 +18,28 @@ fn main() {
         .file("src/formats/jpeg.c")
         .includes(jpeg.include_paths)
         .compile("r9jpeg");
-    // Link the shared library after the C bridge that references it.
+    // Link libjpeg after the C bridge that references it.
+    if static_jpeg {
+        let archive = jpeg
+            .link_paths
+            .iter()
+            .map(|dir| dir.join("libjpeg.a"))
+            .find(|path| path.is_file())
+            .expect("LIBJPEG_STATIC requires libjpeg.a in the pkg-config library path");
+        println!("cargo:rerun-if-changed={}", archive.display());
+    }
+
     for path in jpeg.link_paths {
         println!("cargo:rustc-link-search=native={}", path.display());
     }
 
     for lib in jpeg.libs {
-        println!("cargo:rustc-link-lib=dylib={lib}");
+        let kind = if static_jpeg && lib == "jpeg" {
+            "static"
+        } else {
+            "dylib"
+        };
+        println!("cargo:rustc-link-lib={kind}={lib}");
     }
 
     let bridge = bindgen::Builder::default()
