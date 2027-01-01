@@ -4,6 +4,8 @@
 
 ## Automated checks
 
+[GitHub Actions](../.github/workflows/ci.yml) runs three independent checks on pull requests targeting `main` and pushes to `main`. You can also start the workflow manually from the Actions tab. The Clippy and test jobs read the minimum Rust version from `Cargo.toml` and install the native codec libraries on Ubuntu 26.04. The audit job checks `Cargo.lock` against the current RustSec database. Both Clippy and the audit fail on warnings. Tests marked `#[ignore]` remain separate from the standard test run.
+
 Run from the repository root with [the minimum supported Rust version](../Cargo.toml), currently 1.92.0.
 
 ```sh
