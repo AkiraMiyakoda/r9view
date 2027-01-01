@@ -6,7 +6,6 @@
 use std::path::PathBuf;
 
 fn main() {
-    println!("cargo:rerun-if-env-changed=LIBHEIF_STATIC");
     let jpeg = pkg_config::Config::new()
         .cargo_metadata(false)
         .statik(false)
@@ -58,11 +57,33 @@ fn main() {
 }
 
 fn bindings(name: &str, version: &str, headers: &str) -> bindgen::Builder {
+    let flag = format!("{}_STATIC", name.to_ascii_uppercase());
+    println!("cargo:rerun-if-env-changed={flag}");
+    let static_link = std::env::var_os(&flag).is_some();
     let lib = pkg_config::Config::new()
         .atleast_version(version)
-        .statik(name == "libheif" && std::env::var_os("LIBHEIF_STATIC").is_some())
+        .statik(static_link)
         .probe(name)
         .unwrap_or_else(|err| panic!("install {name} development files ({version} or newer): {err}"));
+
+    if static_link {
+        // pkg-config otherwise falls back to dynamic linking for missing archives.
+        let archives: &[&str] = match name {
+            "libavif" => &["libavif.a", "libdav1d.a"],
+            "libheif" => &["libheif.a"],
+            _ => unreachable!(),
+        };
+
+        for archive in archives {
+            let path = lib
+                .link_paths
+                .iter()
+                .map(|dir| dir.join(archive))
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| panic!("{flag} requires {archive} in the pkg-config library path"));
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
 
     bindgen::Builder::default()
         .header_contents(&format!("{name}.h"), headers)
