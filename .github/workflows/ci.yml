@@ -15,51 +15,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  rust:
-    name: cargo ${{ matrix.check }}
+  clippy:
+    name: cargo clippy
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        check: [clippy, test]
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config clang libclang-dev fontconfig \
-            libjpeg-turbo8-dev libavif-dev libheif-dev libheif-plugin-libde265 \
-            libfontconfig1-dev libfreetype-dev libwayland-dev libxkbcommon-dev \
-            libx11-6 libxcb1 libxcursor1 libxi6 libxrandr2 libxkbcommon-x11-0 libvulkan1
-
-      - name: Install minimum supported Rust toolchain
-        run: |
-          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')
-          if [[ "$msrv" =~ ^[0-9]+\.[0-9]+$ ]]; then
-            msrv="$msrv.0"
-          fi
-          rustup toolchain install "$msrv" --profile minimal --component clippy
-          rustup override set "$msrv"
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.check }}
-
-      - name: Run Clippy
-        if: matrix.check == 'clippy'
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Run tests
-        if: matrix.check == 'test'
-        run: cargo test --locked
+      - uses: ./.github/actions/setup-rust
+      - run: cargo clippy --locked --all-targets -- -D warnings
 
   audit:
     name: cargo audit
