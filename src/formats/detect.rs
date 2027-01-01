@@ -32,20 +32,7 @@ pub(crate) fn read_image(path: &Path) -> Result<(Input, Format)> {
     let meta = file.metadata()?;
     let mut bytes = Vec::with_capacity(HEADER);
     let format = probe(&mut file, &mut bytes)?;
-    if matches!(
-        format,
-        Format::Gif
-            | Format::Jpeg
-            | Format::Png
-            | Format::WebP
-            | Format::Avif
-            | Format::Jxl
-            | Format::Bmp
-            | Format::Tiff
-            | Format::Ico
-    ) && meta.is_file()
-        && meta.len() != 0
-    {
+    if format != Format::Svg && meta.is_file() && meta.len() != 0 {
         let input = Input::file(file, &meta)?;
         input.check()?;
         return Ok((input, format));

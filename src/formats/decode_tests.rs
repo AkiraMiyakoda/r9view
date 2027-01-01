@@ -289,6 +289,8 @@ fn still_files_use_the_open_handle_and_match_byte_snapshots() -> Result<()> {
         "decode/chart.bmp",
         "oriented.jpg",
         "decode/progressive.jpg",
+        "formats/primary.heic",
+        "decode/sequence.heif",
         "formats/multipage.tiff",
         "formats/multi.ico",
         "formats/oriented.png",
