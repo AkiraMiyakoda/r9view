@@ -135,6 +135,13 @@ mod tests {
                     ctx.fonts_mut(|f| {
                         let mut font = f.fonts.font(&family);
                         let faces = font.characters();
+                        let latin = &faces[&'A'][0];
+                        let kana = &faces[&'あ'][0];
+                        assert_eq!(fonts.definitions.font_data[latin].tweak.y_offset, 0.);
+                        let lift = fonts.definitions.font_data[kana].tweak.y_offset;
+                        assert_eq!(lift, if latin == kana { 0. } else { -0.5 });
+
+                        // Check the shared baseline independently of the optical lift.
                         let baseline = |glyph: &egui::epaint::text::Glyph| {
                             let name = &faces[&glyph.chr][0];
                             let tweak = &fonts.definitions.font_data[name].tweak;

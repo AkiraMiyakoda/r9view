@@ -57,6 +57,7 @@ pub(crate) fn resolve(
     }
 
     let mut primary_baseline = None;
+    let mut needs_japanese_fallback = false;
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let mut fields = line.splitn(3, '\t');
         let (Some(path), Some(index), Some(charset)) = (fields.next(), fields.next(), fields.next()) else {
@@ -86,13 +87,23 @@ pub(crate) fn resolve(
         let cmap = face.charmap();
         missing.retain(|&code| cmap.map(code).is_none_or(|id| id.to_u32() == 0));
         if missing.len() < before {
-            let offset = baseline_offset(&face, &mut primary_baseline);
+            let has_kana = cmap.map('あ').is_some();
+            if names.is_empty() {
+                needs_japanese_fallback = !has_kana && cmap.map('A').is_some();
+            }
+
+            let mut tweak = data.tweak.clone();
+            tweak.y_offset_factor = baseline_offset(&face, &mut primary_baseline);
+            // A shared alphabetic baseline leaves Japanese fallback glyphs
+            // slightly low next to Latin text. Lift them in logical points
+            // so the correction does not grow with the heading size.
+            tweak.y_offset = if needs_japanese_fallback && has_kana { -0.5 } else { 0. };
             if !cached {
-                Arc::make_mut(data).tweak.y_offset_factor = offset;
-            } else if data.tweak.y_offset_factor != offset {
+                Arc::make_mut(data).tweak = tweak;
+            } else if data.tweak != tweak {
                 // Regular and bold can share a fallback but have different baselines.
                 let mut adjusted = data.as_ref().clone();
-                adjusted.tweak.y_offset_factor = offset;
+                adjusted.tweak = tweak;
                 name.push_str(weight);
                 fonts.font_data.insert(name.clone(), adjusted.into());
             }
