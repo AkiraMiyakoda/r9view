@@ -1,0 +1,64 @@
+# Media and playback
+
+[Specification index](README.md) · [Directory snapshot](viewer.md#directory-snapshot) · [Rendering](rendering.md) · [Memory settings](configuration.md#prefetch-and-memory)
+
+## Format selection
+
+The decoder reads the entire local file into memory and detects its format from the bytes. The suffixes below drive directory scans, chooser filters and status warnings. For example, a PNG named `portrait.jpg` appears in the folder, decodes as PNG and shows a mismatch warning. A PNG named `portrait.bin` can be opened directly but is absent from the folder list.
+
+| Detected format | Recognized suffixes | Selection and decoding |
+| --- | --- | --- |
+| JPEG | `jpg`, `jpeg`, `jfif`, `pjpeg`, `pjp` | One still, including grayscale JPEG. Apply reported orientation. |
+| PNG | `png`, `apng` | One still or the APNG animation according to the stream. |
+| GIF | `gif` | Without loop information show only the first frame. Otherwise use the animation stream. |
+| WebP | `webp` | Still or animation. Apply orientation to each displayed frame. |
+| AVIF | `avif`, `avifs` | Still or sequence decoded with libavif and dav1d. Select sequence tracks when a track is present but the initial count is one. |
+| JPEG XL | `jxl` | Raw codestream or container. Render loaded keyframes as needed. Request gray sRGB or sRGB and expand one to four channels to RGBA8. Incomplete streams fail. |
+| HEIC, HEIF | `heic`, `heif` | Decode the primary image or first sample of a sequence as a still. Both suffixes are accepted for either label. |
+| TIFF | `tif`, `tiff` | First page only. |
+| BMP | `bmp` | One still. |
+| ICO | `ico` | Largest width × height, then highest bit depth. A directory dimension byte of zero means 256. |
+| SVG | `svg` | Static document rendered at the requested size using system fonts. Embedded image data is supported. External image paths and URLs are ignored. |
+
+### Identification and normalization
+
+- JPEG XL signatures take priority. For an ISO base media file with an initial `ftyp` box, the major and compatible brands determine the family. `avif` or `avis` takes priority. A HEIC major brand gives the HEIC label. Generic `mif1` or `msf1` and compatible-only HEIC brands give the HEIF label.
+- The image library recognizes the other raster signatures. When it cannot identify a format, the XML probe looks for a first element with local name `svg` within the first 64 KiB. Declarations, processing instructions, comments, document types and whitespace may precede it. A nested SVG inside another root does not qualify.
+- The viewer operates on 8-bit RGBA frames. The common still-image path applies decoder orientation before RGBA conversion. The EXIF fallback handles a retained `Exif\0\0` prefix. AVIF applies clean-aperture cropping after RGB conversion, then counterclockwise quarter turns and mirroring. These source transforms define the baseline for user edits.
+- APNG normalizes samples, including 16-bit samples, to eight bits before composing patches. A standalone default image is skipped. Source blending replaces pixels and Over blends with the canvas. Disposal keeps the result, clears the affected patch to transparent or restores the preceding canvas. A zero delay denominator means 100.
+- Each requested RGBA8 canvas must have positive dimensions and fit the single-frame budget. For example, 16,384 × 8,192 pixels consume exactly 512 MiB. Delta frames count at full canvas size. Native decoder allocation checks and GPU texture limits apply separately.
+
+## Playback clock
+
+The worker obtains the first frame and tries to obtain a second before reporting a playable animation. An empty stream fails. A single frame is a still. The first frame is available immediately and the second is the one ready frame held by the playback clock. The status bar reports animation when playback exists, including a paused animation.
+
+| Event | Result |
+| --- | --- |
+| First frame presented | Start the first delay if autoplay is enabled. Otherwise hold the first frame until resumed. |
+| Deadline reached with a ready frame | Consume it, request one more from the worker and update the displayed texture. |
+| Deadline reached before decoding completes | Keep the displayed frame. The worker's completion requests a redraw. |
+| Pause / resume | Preserve the unelapsed portion of the current interval, then schedule it from resume time. |
+| Last play completes | Leave the last frame displayed. |
+| Later frame fails | Stop playback, retain the last uploaded frame and show an error. |
+| Reopen a cached animation | Begin again at its first frame with the configured autoplay policy. |
+
+An unspecified or zero delay becomes **100 ms**. Positive fractional delays retain sub-millisecond precision. The rational timing conversion used for AVIF and JPEG XL rejects a zero timescale. For ordinary clock jitter the next deadline is the previous deadline plus the new frame's duration. If that would already be due, the viewer gives the new frame a full interval starting now. It does not advance through a burst of missed frames.
+
+Internally, zero plays means infinite and a positive count includes the current pass. APNG and JPEG XL provide play counts. WebP uses its decoded loop count. GIF with a positive repeat count and AVIF with a finite repetition count add one initial play. AVIF treats unknown or infinite repetition as unlimited.
+
+## Prefetch and history
+
+Two separate budgets govern reuse. Neither is a limit on total process memory. The currently displayed image, in-flight work, codec allocations, GPU textures and the parsed SVG tree can incur additional costs.
+
+**Image cache.** The viewer shares `image_cache_mib` between previously displayed snapshots and speculative decodes. Setting it to zero disables both. With the default counts, the order from image 5 in a sufficiently large folder is **6, 4, 7**.
+
+1. Interleave Next then Previous by distance. Honor wrapping, stop a direction at a boundary or duplicate, and exclude the current image.
+2. Start at most one speculative decode at a time when the application is free. Skip targets already retained. A file larger than the image budget is not speculatively decoded. SVG prefetch parses the document and defers rasterization until selection.
+3. A navigation request can activate a matching in-flight or parked decoder. Otherwise a new worker can restore a history snapshot. Compare device, inode, file length and change timestamp before reuse. A changed file is read again.
+4. On replacement, retain eligible snapshots without their workers. Keep history in the current directory only. Give priority to previously displayed neighbors, then speculative results in target order, then older history in recency order. Retire displaced workers.
+
+Still-image accounting uses RGBA byte length. A streaming animation counts the encoded data and initial ready frames, or a complete cached loop when available. SVG prefetch counts file length. SVG history additionally counts the retained raster, which can be reused at the same requested size.
+
+**Animation cache.** For a repeating animation, accumulate shared decoded frames up to `animation_cache_mib`. When an entire loop fits, replay it from memory and release the live codec and compressed stream from the animation source. If any frame would exceed the budget, discard the partial loop and reopen the stream on subsequent passes. A zero budget disables loop caching without disabling playback.
+
+**Implementation references** · [Detection](../src/formats/detect.rs) · [Format dispatch](../src/formats/mod.rs) · [APNG](../src/formats/apng.rs) · [AVIF](../src/formats/avif.rs) · [JPEG XL](../src/formats/jxl.rs) · [SVG](../src/formats/svg.rs) · [Playback](../src/media/animation.rs) · [Decoder](../src/media/decoder.rs) · [Prefetch](../src/app/prefetch.rs)
