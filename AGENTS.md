@@ -6,6 +6,8 @@ Write all project documentation in English.
 
 All changes to `main` must go through a pull request, including changes by repository administrators. Work on a separate branch, push it, and open a pull request targeting `main`. Never push directly to `main`.
 
+Leave pull requests open for a human to merge manually. Agents must never merge pull requests or enable auto-merge.
+
 ## Blank lines in Rust
 
 Leave exactly one blank line between a closing brace (`}`) and the next independent block at the same indentation level. This applies to `impl` blocks, functions, structs, `if` statements, `match` expressions, and similar constructs. If the next block has attributes or documentation comments, place the blank line before them. Keep connected constructs such as `} else {` together.
