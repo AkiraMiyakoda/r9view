@@ -655,13 +655,22 @@ impl ApplicationHandler<Message> for App {
             }
             return;
         }
-        if self.view.as_ref().is_none_or(|view| view.parent_window().id() != id) {
+
+        // An SVG can have a window before the decoder delivers its first frame.
+        let viewer_id = self
+            .view
+            .as_ref()
+            .map(View::id)
+            .or_else(|| self.initial_window.as_ref().map(|initial| initial.window.id()));
+        if viewer_id != Some(id) {
             return;
         }
+
         if matches!(event, WindowEvent::CloseRequested) {
             events.exit();
             return;
         }
+
         let Some(view) = &mut self.view else { return };
 
         if let WindowEvent::DroppedFile(path) = event {

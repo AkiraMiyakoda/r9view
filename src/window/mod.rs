@@ -43,6 +43,7 @@ use winit::monitor::MonitorHandle;
 use winit::window::CursorIcon;
 use winit::window::Theme;
 use winit::window::Window;
+use winit::window::WindowId;
 
 use self::toast::Toast;
 use crate::platform::Backend;
@@ -242,6 +243,10 @@ impl View {
 
     pub(crate) fn export(&self, decoder: &Decoder) -> Option<r9view::save::Image> {
         Some(decoder.export(self.pixels.clone(), self.renderer.orientation(), self.info.as_ref()?))
+    }
+
+    pub(crate) fn id(&self) -> WindowId {
+        self.window.id()
     }
 
     pub(crate) fn parent_window(&self) -> Arc<Window> {
