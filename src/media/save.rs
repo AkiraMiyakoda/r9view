@@ -59,6 +59,7 @@ pub struct Image {
     pixels: Arc<RgbaImage>,
     svg: Option<Svg>,
     orientation: Orientation,
+    pub background: [u8; 3],
     pub default_format: Output,
 }
 
@@ -73,6 +74,7 @@ impl Image {
             pixels,
             svg,
             orientation,
+            background: crate::config::get().view.background_color,
             default_format,
         }
     }
@@ -88,7 +90,7 @@ impl Image {
             Output::Png => PngEncoder::new(writer).write_image(&pixels, w, h, ExtendedColorType::Rgba8)?,
             Output::WebP => WebPEncoder::new_lossless(writer).write_image(&pixels, w, h, ExtendedColorType::Rgba8)?,
             Output::Jpeg => {
-                let rgb = flatten(&pixels, crate::config::get().view.background_color);
+                let rgb = flatten(&pixels, self.background);
                 JpegEncoder::new_with_quality(writer, 95).encode(&rgb, w, h, ExtendedColorType::Rgb8)?;
             }
         }
@@ -265,11 +267,12 @@ mod tests {
     #[test]
     fn jpeg_flattens_transparency() -> Result<()> {
         let mut image = sample();
-        image.pixels = Arc::new(RgbaImage::from_pixel(16, 16, image::Rgba([255, 255, 255, 0])));
+        image.pixels = Arc::new(RgbaImage::new(16, 16));
+        image.background = [255; 3];
         let mut bytes = Vec::new();
         image.encode(&mut bytes, Output::Jpeg)?;
         let rgb = image::load_from_memory(&bytes)?.to_rgb8();
-        assert_eq!(rgb[(0, 0)].0, crate::config::get().view.background_color);
+        assert_eq!(rgb[(0, 0)].0, [255; 3]);
         Ok(())
     }
 

@@ -345,7 +345,17 @@ impl App {
             self.show_error(fl!(LOADER, "error-chooser-init"));
             return;
         };
-        if let Some(image) = view.export(&source.decoder) {
+        if let Some(mut image) = view.export(&source.decoder) {
+            // Capture the last saved background, even during an unsaved preview.
+            if let Some(saved) = self
+                .settings
+                .as_ref()
+                .map(window::settings::Settings::config)
+                .or(self.defaults.as_ref())
+            {
+                image.background = saved.view.background_color;
+            }
+
             self.choosing = true;
             desktop.save_as(view.parent_window(), source.path.clone(), image);
         }
@@ -642,6 +652,7 @@ impl ApplicationHandler<Message> for App {
                     Ok(false) => {}
                     Err(error) => {
                         settings.cancel(view);
+                        self.defaults = Some(settings.config().clone());
                         self.settings = None;
                         self.show_error(error.to_string());
                     }
