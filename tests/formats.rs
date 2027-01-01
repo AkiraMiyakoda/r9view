@@ -81,3 +81,14 @@ fn svg_intrinsic_size_embedded_image_fonts_and_external_reference() {
     assert_eq!(image[(9, 1)][3], 0);
     assert!(image.enumerate_pixels().any(|(x, _, p)| x > 16 && p[3] != 0));
 }
+
+#[test]
+#[ignore = "run with LIBHEIF_PLUGIN_PATH pointing to an empty directory and no built-in HEVC decoder"]
+fn missing_hevc_plugin() {
+    for name in ["chart.heic", "sequence.heif"] {
+        let error = load_media(Path::new("tests/fixtures/decode").join(name)).err().unwrap();
+        assert!(error.to_string().contains("libde265"), "{error}");
+    }
+
+    sample("decode/chart.avif");
+}
