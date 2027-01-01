@@ -139,7 +139,7 @@ Animations export as a single frame and SVGs as raster images at their intrinsic
 | JPEG, BMP | Still image |
 | PNG, WebP, AVIF, JPEG XL | Still images and animations, including APNG |
 | GIF | Animation if loop information is present, otherwise the first frame |
-| HEIC, HEIF | Primary image or the first frame of a sequence |
+| HEIC, HEIF | Primary image or the first frame of a sequence. HEVC-encoded images require libde265 (`libde265-0` on Debian and Ubuntu). |
 | TIFF | First page |
 | ICO | Largest image by pixel count, preferring higher color depth in a tie |
 | SVG | Static rendering using system fonts |
