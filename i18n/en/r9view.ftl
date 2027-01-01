@@ -54,7 +54,7 @@ error-folder = Could not load folder: { $reason }
 error-read-directory = Could not read directory { $path }: { $reason }
 error-no-images = No supported images found in { $path }
 error-no-readable-images = No readable images found in { $path }: { $reason }
-error-animation-changed = The file changed during playback
+error-input-changed = The file changed while it was being read
 error-playback = Animation playback stopped: { $reason }
 error-drag = Could not start dragging: { $reason }
 # $hint names the display backend and environment variables to check.

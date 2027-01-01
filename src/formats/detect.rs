@@ -34,7 +34,14 @@ pub(crate) fn read_image(path: &Path) -> Result<(Input, Format)> {
     let format = probe(&mut file, &mut bytes)?;
     if matches!(
         format,
-        Format::Gif | Format::Png | Format::WebP | Format::Avif | Format::Jxl
+        Format::Gif
+            | Format::Png
+            | Format::WebP
+            | Format::Avif
+            | Format::Jxl
+            | Format::Bmp
+            | Format::Tiff
+            | Format::Ico
     ) && meta.is_file()
         && meta.len() != 0
     {
