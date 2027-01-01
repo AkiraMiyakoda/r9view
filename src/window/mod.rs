@@ -61,7 +61,7 @@ pub(crate) enum Command {
     ShowInFolder,
     SaveAs,
     Drag,
-    Navigate(Direction),
+    Navigate { direction: Direction, repeat: bool },
     Replay,
     Exit,
     Redraw,
@@ -127,6 +127,21 @@ fn acquire_frame(
 }
 
 #[derive(Default)]
+struct NavigationPace {
+    last: Option<Instant>,
+    rapid: bool,
+}
+
+impl NavigationPace {
+    // Decide on input, so slow decodes and automatic retries keep the same policy.
+    fn record(&mut self, now: Instant, repeat: bool) {
+        const INTERVAL: Duration = Duration::from_millis(250);
+        self.rapid = repeat || self.last.is_some_and(|last| now.duration_since(last) < INTERVAL);
+        self.last = Some(now);
+    }
+}
+
+#[derive(Default)]
 struct LoadingStatus {
     text: Option<String>,
     deadline: Option<Instant>,
@@ -171,6 +186,7 @@ pub(crate) struct View {
     info: Option<status::Info>,
     toast: Option<Toast>,
     loading: LoadingStatus,
+    pace: NavigationPace,
     playback: Option<Playback>,
     drag: Gesture,
     cursor_icon: CursorIcon,
@@ -270,6 +286,7 @@ impl View {
             info,
             toast: None,
             loading: LoadingStatus::default(),
+            pace: NavigationPace::default(),
             playback,
             drag: Default::default(),
             cursor_icon: CursorIcon::Default,
@@ -388,16 +405,24 @@ impl View {
         }
     }
 
+    pub(crate) fn navigation_started(&mut self, repeat: bool) {
+        self.pace.record(Instant::now(), repeat);
+        if self.pace.rapid && self.renderer.finish_transition() {
+            self.window.request_redraw();
+        }
+    }
+
     pub(crate) fn replace(
         &mut self, first: Arc<image::RgbaImage>, svg_size: Option<(u32, u32)>, info: status::Info,
         playback: Option<Playback>, direction: Option<Direction>,
     ) -> Result<()> {
+        let animate = direction.is_none() || !self.pace.rapid;
         self.renderer.replace_image(
             &self.gpu,
             &first,
             self.config.format,
             playback.is_some(),
-            (self.configured && self.info.is_some()).then_some(r9view::render::Transition {
+            (animate && self.configured && self.info.is_some()).then_some(r9view::render::Transition {
                 mode: self.mode,
                 size: (self.config.width, self.config.height),
                 direction,
@@ -415,6 +440,7 @@ impl View {
         self.dismiss_toast();
         self.playback = playback;
         if direction.is_none() {
+            self.pace = NavigationPace::default();
             self.dismiss();
         } else if let Some(menu) = &mut self.menu {
             menu.set_orientation(self.renderer.orientation());
@@ -696,8 +722,18 @@ impl View {
             }
             Action::SaveAs => return self.info.as_ref().map(|_| Command::SaveAs),
             Action::ShowInFolder => return self.info.as_ref().map(|_| Command::ShowInFolder),
-            Action::Previous => return Some(Command::Navigate(Direction::Previous)),
-            Action::Next => return Some(Command::Navigate(Direction::Next)),
+            Action::Previous => {
+                return Some(Command::Navigate {
+                    direction: Direction::Previous,
+                    repeat: false,
+                });
+            }
+            Action::Next => {
+                return Some(Command::Navigate {
+                    direction: Direction::Next,
+                    repeat: false,
+                });
+            }
 
             Action::Transform(_) | Action::ResetEdits => {
                 self.info.as_ref()?;
@@ -759,8 +795,18 @@ impl View {
     fn execute(&mut self, binding: Binding, steps: i32, wheel: bool, repeat: bool) -> Option<Command> {
         let scale = self.window.scale_factor();
         match binding {
-            Binding::Next => return Some(Command::Navigate(Direction::Next)),
-            Binding::Previous => return Some(Command::Navigate(Direction::Previous)),
+            Binding::Next => {
+                return Some(Command::Navigate {
+                    direction: Direction::Next,
+                    repeat,
+                });
+            }
+            Binding::Previous => {
+                return Some(Command::Navigate {
+                    direction: Direction::Previous,
+                    repeat,
+                });
+            }
             Binding::ZoomIn | Binding::ZoomOut => {
                 let content = status::content(self.window.inner_size().into(), scale);
                 let delta = if binding == Binding::ZoomIn { steps } else { -steps };
@@ -1124,6 +1170,26 @@ fn wheel_steps(remainder: &mut f64, delta: f64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rapid_moves_skip_transitions_until_a_pause() {
+        let mut pace = NavigationPace::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        pace.record(start, false);
+        assert!(!pace.rapid);
+        pace.record(at(249), false);
+        assert!(pace.rapid);
+        pace.record(at(450), false);
+        assert!(pace.rapid);
+        pace.record(at(700), false);
+        assert!(!pace.rapid);
+        // The OS may wait longer than the interval before the first repeat.
+        pace.record(at(1300), true);
+        assert!(pace.rapid);
+        pace.record(at(1600), false);
+        assert!(!pace.rapid);
+    }
 
     #[test]
     fn navigation_delay_survives_repeats_and_clears_on_return() {

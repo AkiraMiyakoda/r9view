@@ -467,6 +467,11 @@ impl Renderer {
         Ok(())
     }
 
+    /// Drop the outgoing snapshot and show the current image at its final position.
+    pub fn finish_transition(&mut self) -> bool {
+        self.fade.take().is_some()
+    }
+
     /// Start the clock on the first drawable frame, after loading and GPU setup.
     pub fn advance_fade(&mut self, now: Instant) -> bool {
         let Some(fade) = &mut self.fade else {

@@ -78,14 +78,14 @@ impl Load {
 fn step_navigation(
     folder: &Folder, current: &Path, direction: Direction, pending: &mut Option<(Source, Load)>,
     target: &mut Option<(PathBuf, Load)>, retired: &mut RetiredDecoders,
-) {
+) -> bool {
     let origin = match pending {
         Some((source, Load::Navigate { .. })) => source.path.as_path(),
-        Some(_) => return,
+        Some(_) => return false,
         None => target.as_ref().map_or(current, |(path, _)| path.as_path()),
     };
     let Some((path, load)) = Load::navigate(folder, origin, direction) else {
-        return;
+        return false;
     };
 
     if let Some((source, _)) = pending.take() {
@@ -93,6 +93,7 @@ fn step_navigation(
     }
 
     *target = (path != current).then_some((path, load));
+    true
 }
 
 enum Message {
@@ -132,7 +133,7 @@ struct App {
     next_id: u64,
     prefetch: Prefetch,
     folder_scans: FolderScans,
-    queued_navigation: Option<Direction>,
+    queued_navigation: Option<(Direction, bool)>,
     navigation_target: Option<(PathBuf, Load)>,
     retired: RetiredDecoders,
     pending: Option<(Source, Load)>,
@@ -258,7 +259,7 @@ impl App {
         }
     }
 
-    fn navigate(&mut self, direction: Direction) {
+    fn navigate(&mut self, direction: Direction, repeat: bool) {
         if self.choosing || self.scan.is_some() || self.queued_navigation.is_some() {
             return;
         }
@@ -267,14 +268,18 @@ impl App {
         if let Some(folder) = &self.folder
             && !self.folder_scans.pending(current.id)
         {
-            step_navigation(
+            if step_navigation(
                 folder,
                 &current.path,
                 direction,
                 &mut self.pending,
                 &mut self.navigation_target,
                 &mut self.retired,
-            );
+            ) && let Some(view) = &mut self.view
+            {
+                view.navigation_started(repeat);
+            }
+
             self.update_navigation();
             return;
         }
@@ -283,7 +288,7 @@ impl App {
             return;
         }
 
-        self.queued_navigation = Some(direction);
+        self.queued_navigation = Some((direction, repeat));
         self.scan_folder();
     }
 
@@ -298,7 +303,7 @@ impl App {
                     self.show_error(fl!(LOADER, "error-drag", reason = e.to_string()));
                 }
             }
-            Command::Navigate(direction) => self.navigate(direction),
+            Command::Navigate { direction, repeat } => self.navigate(direction, repeat),
             Command::Replay => {
                 if let Some(source) = &self.current
                     && let Err(error) = source.decoder.request_replay()
@@ -552,18 +557,16 @@ impl ApplicationHandler<Message> for App {
                     self.scan_folder();
                     return;
                 };
-                let direction = self.queued_navigation.take();
+                let queued = self.queued_navigation.take();
                 match result {
                     Ok(folder) => {
                         self.folder = Some(folder);
                         self.source_changed();
-                        if let Some(direction) = direction {
-                            self.navigate(direction);
+                        if let Some((direction, repeat)) = queued {
+                            self.navigate(direction, repeat);
                         }
                     }
-                    Err(e) if direction.is_some() => {
-                        self.open_error(fl!(LOADER, "error-folder", reason = e.to_string()))
-                    }
+                    Err(e) if queued.is_some() => self.open_error(fl!(LOADER, "error-folder", reason = e.to_string())),
                     Err(_) => {}
                 }
                 return;

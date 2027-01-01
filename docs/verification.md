@@ -66,6 +66,7 @@ target/debug/r9view "$work/images"
 
 | Scenario | Steps | Expected observation |
 | --- | --- | --- |
+| [Rapid transitions](rendering.md#edits-and-transitions) | With a 250 ms transition, step through contrasting images at 100 ms intervals. Pause, then step once. Repeat with both fade modes and with a held arrow key. | The first move animates. Rapid steps show individual images without accumulating blends. After the pause, the next single step animates again. |
 | [Rapid navigation](viewer.md#opening-and-replacing-images) | Disable the image cache. Place two large JPEGs between two small images. Starting on the first file, press Right three times during decoding. Then press Left and immediately Right. | The last file appears. For navigation lasting more than 100 ms, the bar shows the latest requested position and filename while the title stays with the displayed file. Fast loads skip the loading label. Superseded decodes that reached a checkpoint log `cancelled` without a failure toast. Reversing to the last file keeps its view. |
 | [Directory navigation](viewer.md#directory-snapshot) | With defaults, press Right twice, then Left. Wait for each navigation to finish before pressing the next key. | Start at `photo2.png` (1 of 3). Skip the corrupt entry to `photo10.png` (3 of 3), stop there, then return to the first file. |
 | [Content detection](media.md#format-selection) | Open `photo.bin` directly. Open a copy named `photo.jpg` next. | Both decode as PNG and warn about the suffix. Only the JPEG-named copy receives a list position after scanning. |
