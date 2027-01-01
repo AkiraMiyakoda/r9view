@@ -8,12 +8,17 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::ptr::NonNull;
 
+use ffi::*;
 use image::imageops;
-use libavif_sys::*;
 
 use super::*;
 use crate::animation::frame_delay;
 use crate::media::input::Reader;
+
+#[allow(non_camel_case_types, non_snake_case, non_upper_case_globals, dead_code, clippy::all)]
+mod ffi {
+    include!(concat!(env!("OUT_DIR"), "/avif.rs"));
+}
 
 // libavif requests ranges at arbitrary offsets. Keep the callback and its
 // scratch buffer stable until avifDecoderDestroy, including on parse errors.
@@ -84,6 +89,10 @@ fn open(input: Input) -> Result<(u32, Stream)> {
     // SAFETY: libavif owns its decoder and image. Decoder keeps the input
     // allocation alive and all calls are serialized on the worker.
     unsafe {
+        if avifCodecName(AVIF_CODEC_CHOICE_DAV1D, AVIF_CODEC_FLAG_CAN_DECODE).is_null() {
+            return Err("AVIF: libavif was built without dav1d decoding support".into());
+        }
+
         let d = NonNull::new(avifDecoderCreate()).ok_or("AVIF decoder allocation")?;
         let mut owner = Decoder(
             d,
