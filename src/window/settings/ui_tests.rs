@@ -183,5 +183,22 @@ fn apply_cancel_and_save() -> Result<()> {
     assert!(matches!(ui.editor.decision, Decision::Save));
     ui.editor.save()?;
     assert_eq!(Config::load_or_create(&path)?, Config::default());
+
+    let keymap = path.with_file_name("keymap.toml");
+    ui.click(tr!("settings-descending-order"));
+    ui.click(tr!("settings-key-bindings"));
+    ui.click("Ctrl+O  ×");
+    std::fs::write(&keymap, "open = []\n")?;
+    assert!(ui.editor.save().is_err());
+    assert_eq!(Config::load_or_create(&path)?, Config::default());
+    assert_eq!(ui.editor.original, Config::default());
+    assert!(ui.editor.keys.dirty());
+    assert!(r9view::config::keymap::get().owner("Ctrl+O").is_some());
+
+    std::fs::write(&keymap, "open = ['Ctrl+O']\n")?;
+    ui.editor.save()?;
+    assert!(!ui.editor.dirty());
+    assert!(Config::load_or_create(&path)?.navigation.descending);
+    assert!(r9view::config::keymap::get().owner("Ctrl+O").is_none());
     Ok(())
 }

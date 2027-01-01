@@ -111,17 +111,9 @@ impl Editor {
     }
 
     fn save(&mut self) -> Result<()> {
-        if self.original != self.draft {
-            let path = r9view::config::path().ok_or("No config directory")?;
-            if path.exists() && Config::load_or_create(&path)? != self.original {
-                return Err(tr!("settings-changed-on-disk").into());
-            }
-
-            self.draft.save(&path)?;
-            self.original = self.draft.clone();
-        }
-
-        self.keys.save()?;
+        self.draft.save_changes(&self.original, self.keys.changes())?;
+        self.original.clone_from(&self.draft);
+        self.keys.mark_saved();
         Ok(())
     }
 

@@ -256,6 +256,17 @@ impl Keymap {
     }
 
     pub fn save(&self) -> Result<()> {
+        let (file, updated) = self.stage()?;
+        file.commit()?;
+        updated.install();
+        Ok(())
+    }
+
+    pub(super) fn install(self) {
+        *MAP.write().unwrap() = self;
+    }
+
+    pub(super) fn stage(&self) -> Result<(file::Staged, Self)> {
         let path = file::path()
             .ok_or("Missing config directory")?
             .with_file_name("keymap.toml");
@@ -278,9 +289,7 @@ impl Keymap {
 
         let text = doc.to_string();
         let updated = Keymap::parse(&text.parse()?)?;
-        file.write(&text)?;
-        *MAP.write().unwrap() = updated;
-        Ok(())
+        Ok((file.stage(&text)?, updated))
     }
 
     pub fn lookup(&self, mods: ModifiersState, input: Input) -> Option<Action> {

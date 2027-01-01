@@ -64,12 +64,12 @@ impl Keys {
         !self.edits.same_bindings(&self.original)
     }
 
-    pub(super) fn save(&mut self) -> Result<(), String> {
-        if self.dirty() {
-            self.edits.save().map_err(|e| e.to_string())?;
-            self.original = self.edits.clone();
-        }
-        Ok(())
+    pub(super) fn changes(&self) -> Option<&Keymap> {
+        self.dirty().then_some(&self.edits)
+    }
+
+    pub(super) fn mark_saved(&mut self) {
+        self.original.clone_from(&self.edits);
     }
 
     pub(super) fn capture(&mut self, event: &WindowEvent) -> bool {

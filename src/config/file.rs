@@ -18,7 +18,9 @@ use toml_edit::Value;
 
 use super::Config;
 use super::DEFAULTS;
+use super::keymap::Keymap;
 use crate::Result;
+use crate::i18n::LOADER;
 
 pub fn path() -> Option<PathBuf> {
     crate::system::config_dir().map(|p| p.join("config.toml"))
@@ -84,7 +86,7 @@ impl Config {
         let doc = parse(&text)?;
         let config = Self::read(&doc);
         if complete {
-            config.write(file, doc)?;
+            file.write(&config.encode_document(doc)?)?;
         }
         Ok(config)
     }
@@ -92,16 +94,43 @@ impl Config {
     /// Re-read before editing so unrelated keys and comments survive.
     pub fn save(&self, path: &Path) -> Result<()> {
         let (file, text) = ConfigFile::read(path)?;
-        self.write(file, parse(text.as_deref().unwrap_or(DEFAULTS))?)
+        let doc = parse(text.as_deref().unwrap_or(DEFAULTS))?;
+        file.write(&self.encode_document(doc)?)
     }
 
-    fn write(&self, file: ConfigFile, mut doc: DocumentMut) -> Result<()> {
+    fn encode_document(&self, mut doc: DocumentMut) -> Result<String> {
         self.update(&mut doc)?;
         let text = doc.to_string();
         if Self::read(&text.parse()?) != *self {
             return Err("Invalid configuration".into());
         }
-        file.write(&text)
+        Ok(text)
+    }
+
+    /// Stage both documents before replacing either one. Publish shortcuts only after success.
+    pub fn save_changes(&self, original: &Self, keys: Option<&Keymap>) -> Result<()> {
+        if self == original {
+            return keys.map_or(Ok(()), Keymap::save);
+        }
+
+        let path = path().ok_or("No config directory")?;
+        let (file, old) = ConfigFile::read(&path)?;
+        let doc = parse(old.as_deref().unwrap_or(DEFAULTS))?;
+        if Self::read(&doc) != *original {
+            return Err(i18n_embed_fl::fl!(LOADER, "settings-changed-on-disk").into());
+        }
+
+        let config = file.stage(&self.encode_document(doc)?)?;
+        if let Some(keys) = keys {
+            let (bindings, updated) = keys.stage()?;
+            let backup = old.as_deref().map(|text| file.stage(text)).transpose()?;
+            config.commit_pair(backup, bindings)?;
+            updated.install();
+        } else {
+            config.commit()?;
+        }
+
+        Ok(())
     }
 }
 
@@ -143,6 +172,10 @@ impl ConfigFile {
     }
 
     pub(super) fn write(self, text: &str) -> Result<()> {
+        self.stage(text)?.commit()
+    }
+
+    pub(super) fn stage(&self, text: &str) -> Result<Staged> {
         let dir = self.path.parent().ok_or("missing config directory")?;
         let mut builder = tempfile::Builder::new();
         if self.permissions.is_none() {
@@ -154,16 +187,60 @@ impl ConfigFile {
 
         let mut tmp = builder.tempfile_in(dir)?;
         tmp.write_all(text.as_bytes())?;
-        let replace = self.permissions.is_some();
-        if let Some(permissions) = self.permissions {
+        if let Some(permissions) = self.permissions.clone() {
             tmp.as_file().set_permissions(permissions)?;
         }
+
         tmp.as_file().sync_all()?;
-        if replace {
-            tmp.persist(self.path)?;
+        Ok(Staged {
+            tmp,
+            path: self.path.clone(),
+            replace: self.permissions.is_some(),
+        })
+    }
+}
+
+pub(super) struct Staged {
+    tmp: tempfile::NamedTempFile,
+    path: PathBuf,
+    replace: bool,
+}
+
+impl Staged {
+    pub(super) fn commit(self) -> Result<()> {
+        if self.replace {
+            self.tmp.persist(self.path)?;
         } else {
-            tmp.persist_noclobber(self.path)?;
+            self.tmp.persist_noclobber(self.path)?;
         }
+
+        Ok(())
+    }
+
+    fn commit_pair(self, backup: Option<Self>, second: Self) -> Result<()> {
+        if self.path == second.path {
+            return Err("Settings and key bindings share the same file".into());
+        }
+
+        let path = self.path.clone();
+        self.commit()?;
+        let written = crate::system::stamp(&path);
+        if let Err(error) = second.commit() {
+            if written.is_none() || written != crate::system::stamp(&path) {
+                return Err(format!("{error}. Cannot roll back changes to {}", path.display()).into());
+            }
+
+            let restored = match backup {
+                Some(previous) => previous.commit(),
+                None => fs::remove_file(&path).map_err(Into::into),
+            };
+            if let Err(restore) = restored {
+                return Err(format!("{error}. Could not restore {}: {restore}", path.display()).into());
+            }
+
+            return Err(error);
+        }
+
         Ok(())
     }
 }
@@ -172,6 +249,29 @@ impl ConfigFile {
 mod tests {
     use super::*;
     use crate::view::Filter;
+
+    #[test]
+    fn failed_second_replacement_restores_existing_or_absent_config() -> Result<()> {
+        for previous in [None, Some("# original\n[view]\nmode = 'fit'\n")] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("config.toml");
+            let keys = dir.path().join("keymap.toml");
+            if let Some(text) = previous {
+                fs::write(&path, text)?;
+            }
+
+            let (file, original) = ConfigFile::read(&path)?;
+            let config = file.stage("new")?;
+            let backup = original.as_deref().map(|text| file.stage(text)).transpose()?;
+            let second = ConfigFile::read(&keys)?.0.stage("new")?;
+            fs::write(&keys, "concurrent change")?;
+            assert!(config.commit_pair(backup, second).is_err());
+            assert_eq!(ConfigFile::read(&path)?.1, original);
+            assert_eq!(fs::read_to_string(keys)?, "concurrent change");
+        }
+
+        Ok(())
+    }
 
     #[test]
     fn embedded_settings_match_schema() -> Result<()> {
