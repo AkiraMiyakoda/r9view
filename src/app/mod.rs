@@ -729,8 +729,12 @@ impl ApplicationHandler<Message> for App {
                 .poll_interval()
                 .or_else(|| retiring.then_some(Duration::from_millis(50)))
         };
-        if let Some(interval) = interval {
-            let poll = Instant::now() + interval;
+        let repaint = self
+            .settings
+            .as_mut()
+            .and_then(window::settings::Settings::next_repaint);
+        let poll = interval.map(|delay| Instant::now() + delay);
+        if let Some(poll) = poll.into_iter().chain(repaint).min() {
             if !matches!(flow, ControlFlow::WaitUntil(t) if t < poll) {
                 flow = ControlFlow::WaitUntil(poll);
             }

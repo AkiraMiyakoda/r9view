@@ -21,6 +21,7 @@ mod style;
 mod ui_tests;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use r9view::Result;
 use r9view::config::Config;
@@ -261,9 +262,15 @@ pub(crate) struct Settings {
     ctx: egui::Context,
     input: egui_winit::State,
     painter: egui_wgpu::Renderer,
+    repaint_at: Option<Instant>,
     editor: Editor,
     initial: ScaleFilters,
     previous: Config,
+}
+
+fn repaint_deadline(now: Instant, output: &egui::FullOutput) -> Option<Instant> {
+    let delay = output.viewport_output.get(&egui::ViewportId::ROOT)?.repaint_delay;
+    now.checked_add(delay)
 }
 
 fn settings_theme(theme: winit::window::Theme) -> egui::Theme {
@@ -312,6 +319,7 @@ impl Settings {
             ctx,
             input,
             painter,
+            repaint_at: None,
             editor,
             initial: view.renderer.scale_filters,
             previous: defaults.clone(),
@@ -324,6 +332,14 @@ impl Settings {
 
     pub(crate) fn id(&self) -> WindowId {
         self.window.id()
+    }
+
+    pub(crate) fn next_repaint(&mut self) -> Option<Instant> {
+        if self.repaint_at.take_if(|due| *due <= Instant::now()).is_some() {
+            self.window.request_redraw();
+        }
+
+        self.repaint_at
     }
 
     pub(crate) fn fonts_changed(&self) {
@@ -384,19 +400,17 @@ impl Settings {
             return Ok(false);
         }
 
-        if self.input.on_window_event(&self.window, &event).repaint {
-            self.window.request_redraw();
-        }
-
         match event {
             WindowEvent::CloseRequested => {
                 self.editor.close();
                 self.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                self.repaint_at = None;
                 self.draw(view)?;
                 self.preview(view);
             }
+            _ if self.input.on_window_event(&self.window, &event).repaint => self.window.request_redraw(),
             _ => {}
         }
 
@@ -443,10 +457,8 @@ impl Settings {
         };
         let input = self.input.take_egui_input(&self.window);
         let output = self.ctx.run(input, |ctx| self.editor.show(ctx));
+        self.repaint_at = repaint_deadline(Instant::now(), &output);
         self.input.handle_platform_output(&self.window, output.platform_output);
-        if self.ctx.has_requested_repaint() {
-            self.window.request_redraw();
-        }
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [size.width, size.height],
             pixels_per_point: output.pixels_per_point,
@@ -501,6 +513,21 @@ mod tests {
     use r9view::view::Filter;
 
     use super::*;
+
+    #[test]
+    fn idle_settings_sleep_until_egui_requests_another_frame() {
+        use std::time::Duration;
+
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let frame = |delay| ctx.run(Default::default(), |ctx| ctx.request_repaint_after(delay));
+        assert_eq!(repaint_deadline(now, &frame(Duration::ZERO)), Some(now));
+        let _ = frame(Duration::MAX);
+        let idle = ctx.run(Default::default(), |_| {});
+        assert_eq!(repaint_deadline(now, &idle), None);
+        let later = repaint_deadline(now, &frame(Duration::from_secs(1))).unwrap();
+        assert!(later > now && later <= now + Duration::from_secs(1));
+    }
 
     #[test]
     fn editing_one_direction_preserves_the_other_session_filter() {
