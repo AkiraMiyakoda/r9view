@@ -21,6 +21,7 @@ use super::animation::Media;
 use super::animation::Playback;
 use super::animation::Replay;
 use super::animation::TimedFrame;
+use super::input::Input;
 use crate::formats;
 use crate::formats::Prepared;
 use crate::status::Info;
@@ -31,6 +32,7 @@ type Size = (u32, u32);
 enum Request {
     Activate,
     Next,
+    Replay,
     Svg(Size),
 }
 
@@ -88,6 +90,31 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    fn restore(self, path: &Path, rendered: &mut Option<Arc<RgbaImage>>) -> Option<(Prepared, Info)> {
+        let prepared = if let Some(svg) = self.document {
+            *rendered = Some(self.first);
+            Prepared::Svg(svg)
+        } else {
+            let animation = match self.replay {
+                Some(replay) => Some(replay.restart(&self.first, || {
+                    let file = std::fs::File::open(path).ok()?;
+                    let meta = file.metadata().ok()?;
+                    if Stamp::from_metadata(&meta)? != self.stamp {
+                        return None;
+                    }
+
+                    Input::file(file, &meta).ok()
+                })?),
+                None => None,
+            };
+            Prepared::Raster(Media {
+                first: self.first,
+                animation,
+            })
+        };
+        Some((prepared, self.info))
+    }
+
     pub fn bytes(&self) -> usize {
         if let Some(replay) = &self.replay {
             return replay.bytes(&self.first);
@@ -112,9 +139,9 @@ fn timed<T, E>(path: &Path, source: &str, stage: &str, operation: impl FnOnce() 
 }
 
 fn read(path: &Path, source: &str) -> crate::Result<(Prepared, Info)> {
-    let bytes = timed(path, source, "read", || formats::read_image(path))?;
-    let len = bytes.len();
-    let (image, format) = timed(path, source, "decode", || formats::prepare(bytes.into()))?;
+    let (input, format) = timed(path, source, "read", || formats::read_image(path))?;
+    let len = usize::try_from(input.len())?;
+    let image = timed(path, source, "decode", || formats::prepare(input, format))?;
     let animated = matches!(&image, Prepared::Raster(media) if media.animation.is_some());
     Ok((image, Info::new(format, path, animated, len)))
 }
@@ -162,19 +189,11 @@ impl Decoder {
             let mut loaded = None;
             let mut rendered = None;
             let mut before = stamp(&path);
-            if let Some(saved) = saved.filter(|saved| Some(saved.stamp) == before) {
+            if let Some(saved) = saved.filter(|saved| Some(saved.stamp) == before)
+                && let Some(data) = saved.restore(&path, &mut rendered)
+            {
                 let _ = writeln!(std::io::stdout(), "[display] reuse history {path:?}");
-                let prepared = if let Some(svg) = saved.document {
-                    rendered = Some(saved.first);
-                    Prepared::Svg(svg)
-                } else {
-                    let animation = saved.replay.map(|replay| replay.restart(&saved.first));
-                    Prepared::Raster(Media {
-                        first: saved.first,
-                        animation,
-                    })
-                };
-                loaded = Some(Ok((prepared, saved.info)));
+                loaded = Some(Ok(data));
             } else if let Some(ready) = ready {
                 if before.is_some_and(|file| file.len <= crate::config::image_cache_limit() as u64) {
                     loaded = Some(read(&path, "prefetch"));
@@ -183,7 +202,7 @@ impl Decoder {
                 // A navigation request can arrive before decoding finishes. In
                 // that case Activate is already queued and no work is repeated.
                 let cost = match (&loaded, before) {
-                    (Some(Ok((Prepared::Raster(media), _))), Some(file)) => media.prefetched_bytes(file.len as usize),
+                    (Some(Ok((Prepared::Raster(media), _))), Some(_)) => media.prefetched_bytes(),
                     (Some(Ok((Prepared::Svg(_), _))), Some(file)) => file.len as usize,
                     _ => 0,
                 };
@@ -273,9 +292,13 @@ impl Decoder {
             let Some(mut animation) = animation else {
                 return;
             };
-            while let Ok(Request::Next) = requests.recv() {
+            while let Ok(request) = requests.recv() {
                 let cached = animation.is_cached();
-                let frame = animation.read_next();
+                let frame = match request {
+                    Request::Next => animation.read_next(),
+                    Request::Replay => animation.replay().map(Some),
+                    _ => break,
+                };
                 if !cached
                     && animation.is_cached()
                     && let Some(saved) = shared.lock().unwrap().as_mut()
@@ -285,14 +308,10 @@ impl Decoder {
                 }
 
                 match frame {
-                    Ok(Some(frame)) => {
-                        if !emit(Decoded::Next(Some(frame))) {
+                    Ok(next) => {
+                        if !emit(Decoded::Next(next)) {
                             break;
                         }
-                    }
-                    Ok(None) => {
-                        emit(Decoded::Next(None));
-                        break;
                     }
                     Err(e) => {
                         emit(Decoded::PlaybackFailed(format!("{}: {e}", path.display())));
@@ -312,6 +331,10 @@ impl Decoder {
     // Only the consumption of a ready frame grants another decode.
     pub fn request_next(&self) -> crate::Result<()> {
         self.send(Request::Next)
+    }
+
+    pub fn request_replay(&self) -> crate::Result<()> {
+        self.send(Request::Replay)
     }
 
     pub fn export(
@@ -494,6 +517,127 @@ mod tests {
             panic!("expected a decode failure");
         };
         assert_eq!(message, "Cargo.toml: Unsupported format");
+    }
+
+    #[test]
+    fn in_place_changes_stop_playback_even_with_buffered_input() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for truncate in [true, false] {
+            let path = dir.path().join("input.gif");
+            std::fs::copy("tests/fixtures/decode/cycle.gif", &path)?;
+            let (tx, rx) = mpsc::channel();
+            let worker = Decoder::spawn(path.clone(), move |e| tx.send(e).is_ok())?;
+            assert!(matches!(
+                rx.recv_timeout(TIMEOUT)?,
+                Decoded::Loaded { playback: Some(_), .. }
+            ));
+            let mut file = std::fs::File::options().write(true).open(&path)?;
+            if truncate {
+                file.set_len(10)?;
+            } else {
+                file.write_all(b"changed")?;
+                file.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+            }
+
+            worker.request_next()?;
+            assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::PlaybackFailed(msg)
+                if msg.contains("file changed")));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn single_play_replays_from_the_open_file_after_unlink() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("single.webp");
+        let mut bytes = include_bytes!("../../tests/fixtures/decode/cycle.webp").to_vec();
+        let anim = bytes.windows(4).position(|w| w == b"ANIM").unwrap();
+        bytes[anim + 12..anim + 14].copy_from_slice(&1u16.to_le_bytes());
+        std::fs::write(&path, bytes)?;
+        let (tx, rx) = mpsc::channel();
+        let worker = Decoder::spawn(path.clone(), move |e| tx.send(e).is_ok())?;
+        let Decoded::Loaded {
+            first,
+            playback: Some(mut clock),
+            ..
+        } = rx.recv_timeout(TIMEOUT)?
+        else {
+            panic!("expected an animation")
+        };
+        let mut now = Instant::now();
+        clock.start(now);
+        for pass in 0..3 {
+            if pass > 0 {
+                assert!(clock.request_replay(now));
+                assert!(!clock.request_replay(now));
+                assert!(clock.deadline().is_none());
+                worker.request_replay()?;
+                let Decoded::Next(Some(frame)) = rx.recv_timeout(TIMEOUT)? else {
+                    panic!()
+                };
+                clock.supply(frame);
+                assert_eq!(clock.advance(now).unwrap(), first);
+                worker.request_next()?;
+                let Decoded::Next(Some(frame)) = rx.recv_timeout(TIMEOUT)? else {
+                    panic!()
+                };
+                clock.supply(frame);
+            }
+
+            for frame_no in 1..=2 {
+                now = clock.deadline().unwrap();
+                assert_ne!(clock.advance(now).unwrap(), first);
+                worker.request_next()?;
+                match rx.recv_timeout(TIMEOUT)? {
+                    Decoded::Next(Some(frame)) if frame_no == 1 => clock.supply(frame),
+                    Decoded::Next(None) if frame_no == 2 => clock.finish(),
+                    _ => panic!("unexpected frame on pass {pass}"),
+                }
+            }
+
+            if pass == 0 {
+                std::fs::remove_file(&path)?;
+            }
+
+            now += Duration::from_secs(1);
+            clock.start(now);
+            assert!(clock.deadline().is_none());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn file_history_reopens_only_the_same_animation() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("cycle.gif");
+        std::fs::copy("tests/fixtures/decode/cycle.gif", &path)?;
+        let (tx, rx) = mpsc::channel();
+        let worker = Decoder::spawn(path.clone(), move |e| tx.send(e).is_ok())?;
+        let Decoded::Loaded { first, .. } = rx.recv_timeout(TIMEOUT)? else {
+            panic!()
+        };
+        let saved = worker.take_snapshot().unwrap();
+        drop(worker);
+        let (tx, rx) = mpsc::channel();
+        let restored = Decoder::restore(path.clone(), saved, move |e| tx.send(e).is_ok())?;
+        let Decoded::Loaded { first: again, .. } = rx.recv_timeout(TIMEOUT)? else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(&first, &again));
+        restored.request_next()?;
+        assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Next(Some(_))));
+        let saved = restored.take_snapshot().unwrap();
+        drop(restored);
+        std::fs::copy("tests/fixtures/position.png", &path)?;
+        let (tx, rx) = mpsc::channel();
+        let _updated = Decoder::restore(path, saved, move |e| tx.send(e).is_ok())?;
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT)?,
+            Decoded::Loaded { playback: None, .. }
+        ));
+        Ok(())
     }
 
     #[test]

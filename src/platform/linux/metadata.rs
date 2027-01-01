@@ -16,14 +16,19 @@ pub(crate) struct Stamp {
 }
 
 pub(crate) fn stamp(path: &Path) -> Option<Stamp> {
-    let m = path.metadata().ok()?;
-    if !m.is_file() {
-        return None;
+    Stamp::from_metadata(&path.metadata().ok()?)
+}
+
+impl Stamp {
+    pub(crate) fn from_metadata(m: &std::fs::Metadata) -> Option<Self> {
+        if !m.is_file() {
+            return None;
+        }
+        Some(Stamp {
+            device: m.dev(),
+            inode: m.ino(),
+            len: m.len(),
+            changed: (m.ctime(), m.ctime_nsec()),
+        })
     }
-    Some(Stamp {
-        device: m.dev(),
-        inode: m.ino(),
-        len: m.len(),
-        changed: (m.ctime(), m.ctime_nsec()),
-    })
 }

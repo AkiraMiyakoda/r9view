@@ -14,6 +14,7 @@ gif = "0.14"
 i18n-embed = { version = "0.16", features = ["desktop-requester", "fluent-system"] }
 i18n-embed-fl = "0.10"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+image-webp = "0.2.5"
 imgalifier-heif = "0.1"
 jxl-oxide = "0.12"
 libavif-sys = { version = "0.18", default-features = false, features = ["codec-dav1d"] }

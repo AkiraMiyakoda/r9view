@@ -117,7 +117,7 @@ Each top-level action in `keymap.toml` takes an array of strings. A supplied arr
 | `copy` | `["Ctrl+C"]` | Copy the oriented frame |
 | `save_as` | `["Ctrl+Shift+S"]` | Save an edited image |
 | `show_in_folder` | `["Ctrl+Shift+O"]` | Reveal the current file |
-| `toggle_pause` | `["Space"]` | Pause or resume playback |
+| `toggle_pause` | `["Space"]` | Pause, resume or replay a finished animation |
 | `cycle_filter` | `["N"]` | Cycle the active filter |
 | `exit` | `["Escape"]` | Dismiss a toast or exit |
 | `rotate_left` | `[]` | Rotate 90° left |

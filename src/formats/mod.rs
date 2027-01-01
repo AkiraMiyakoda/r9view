@@ -16,7 +16,6 @@ use std::io::Cursor;
 use detect::detect;
 pub(crate) use detect::read_image;
 use i18n_embed_fl::fl;
-use image::AnimationDecoder;
 use image::DynamicImage;
 use image::Frame;
 use image::ImageDecoder;
@@ -24,8 +23,6 @@ use image::ImageFormat;
 use image::ImageReader;
 use image::RgbaImage;
 use image::codecs::ico::IcoDecoder;
-use image::codecs::webp::WebPDecoder;
-use image::metadata::LoopCount;
 use image::metadata::Orientation;
 pub(crate) use svg::Svg;
 
@@ -36,6 +33,7 @@ use crate::animation::Stream;
 use crate::animation::check_frame_size;
 use crate::animation::max_frame_pixels;
 use crate::i18n::LOADER;
+use crate::media::input::Input;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Format {
@@ -96,12 +94,17 @@ pub fn extensions() -> impl Iterator<Item = &'static str> {
 }
 
 pub(crate) fn decode(bytes: Bytes, render_svg: impl FnOnce(Svg) -> Result<Media>) -> Result<(Media, Format)> {
-    let (image, format) = prepare(bytes)?;
-    let media = match image {
+    let format = detect(&bytes).ok_or_else(|| fl!(LOADER, "error-unsupported"))?;
+    Ok((decode_input(Input::Memory(bytes), format, render_svg)?, format))
+}
+
+pub(crate) fn decode_input(
+    input: Input, format: Format, render_svg: impl FnOnce(Svg) -> Result<Media>,
+) -> Result<Media> {
+    Ok(match prepare(input, format)? {
         Prepared::Raster(media) => media,
         Prepared::Svg(svg) => render_svg(svg)?,
-    };
-    Ok((media, format))
+    })
 }
 
 // SVG rasterization needs the current viewport, which can change after prefetch.
@@ -110,23 +113,23 @@ pub(crate) enum Prepared {
     Svg(Svg),
 }
 
-pub(crate) fn prepare(bytes: Bytes) -> Result<(Prepared, Format)> {
-    let format = detect(&bytes).ok_or_else(|| fl!(LOADER, "error-unsupported"))?;
-    let raster = |kind| still(ImageReader::with_format(Cursor::new(bytes.as_ref()), kind).into_decoder()?);
-    let media = match format {
-        Format::Jxl => jxl::decode(bytes)?,
-        Format::Avif => avif::decode(bytes)?,
-        Format::Heic | Format::Heif => heif(&bytes)?,
-        Format::Gif => Media::gif(bytes)?,
-        Format::Png => apng::decode(bytes)?,
-        Format::WebP => webp(bytes)?,
-        Format::Jpeg => raster(ImageFormat::Jpeg)?,
-        Format::Tiff => raster(ImageFormat::Tiff)?,
-        Format::Bmp => raster(ImageFormat::Bmp)?,
-        Format::Ico => ico(&bytes)?,
-        Format::Svg => return Ok((Prepared::Svg(Svg::parse(&bytes)?), format)),
+pub(crate) fn prepare(input: Input, format: Format) -> Result<Prepared> {
+    let raster = |kind| still(ImageReader::with_format(Cursor::new(input.buffered()?), kind).into_decoder()?);
+    let pixels = match format {
+        Format::Jxl => jxl::decode(input.clone()),
+        Format::Avif => avif::decode(input.clone()),
+        Format::Gif => Media::gif_input(input.clone()),
+        Format::Png => apng::decode(input.clone()),
+        Format::WebP => webp(input.clone()),
+        Format::Heic | Format::Heif => heif(input.buffered()?),
+        Format::Jpeg => raster(ImageFormat::Jpeg),
+        Format::Tiff => raster(ImageFormat::Tiff),
+        Format::Bmp => raster(ImageFormat::Bmp),
+        Format::Ico => ico(input.buffered()?),
+        Format::Svg => return Ok(Prepared::Svg(Svg::parse(input.buffered()?)?)),
     };
-    Ok((Prepared::Raster(media), format))
+    input.check()?;
+    Ok(Prepared::Raster(pixels?))
 }
 
 fn heif(bytes: &[u8]) -> Result<Media> {
@@ -147,29 +150,67 @@ fn heif(bytes: &[u8]) -> Result<Media> {
     ))
 }
 
-fn webp(bytes: Bytes) -> Result<Media> {
-    let decoder = WebPDecoder::new(Cursor::new(bytes.clone()))?;
-    if !decoder.has_animation() {
-        return still(decoder);
-    }
-    let (w, h) = decoder.dimensions();
-    check_frame_size(w, h)?;
-    let plays = match decoder.loop_count() {
-        LoopCount::Infinite => 0,
-        LoopCount::Finite(n) => n.get(),
-    };
-    Media::stream(bytes, plays, webp_frames(decoder)?, |data| {
-        webp_frames(WebPDecoder::new(Cursor::new(data))?)
-    })
+// Use the underlying WebP decoder directly so the cache decision can use
+// the container's frame count before decoding the first loop.
+fn webp(input: Input) -> Result<Media> {
+    let (plays, frames) = webp_frames(input.clone())?;
+    Media::stream(input, plays, frames, |data| Ok(webp_frames(data)?.1))
 }
 
-// Some WebP encoders retain the six-byte JPEG APP1 prefix.
+fn webp_frames(input: Input) -> Result<(u32, Stream)> {
+    let mut decoder = image_webp::WebPDecoder::new(input.reader())?;
+    let (w, h) = decoder.dimensions();
+    check_frame_size(w, h)?;
+    let orientation = decoder
+        .exif_metadata()?
+        .as_deref()
+        .and_then(exif_orientation)
+        .unwrap_or(Orientation::NoTransforms);
+    let plays = match decoder.loop_count() {
+        image_webp::LoopCount::Forever => 0,
+        image_webp::LoopCount::Times(n) => u32::from(n.get()),
+    };
+    let alpha = decoder.has_alpha();
+    let count = if decoder.is_animated() { decoder.num_frames() } else { 1 };
+    let frames = (0..count).map(move |_| {
+        let mut read = |pixels: &mut [u8]| -> Result<u32> {
+            if decoder.is_animated() {
+                return Ok(decoder.read_frame(pixels)?);
+            }
+
+            decoder.read_image(pixels)?;
+            Ok(0)
+        };
+        let (mut img, ms) = if alpha {
+            let mut rgba = RgbaImage::new(w, h);
+            let ms = read(&mut rgba)?;
+            (DynamicImage::ImageRgba8(rgba), ms)
+        } else {
+            let mut rgb = image::RgbImage::new(w, h);
+            let ms = read(&mut rgb)?;
+            (DynamicImage::ImageRgb8(rgb), ms)
+        };
+        img.apply_orientation(orientation);
+        Ok(Frame::from_parts(
+            img.into_rgba8(),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(ms, 1),
+        ))
+    });
+    Ok((plays, Box::new(frames)))
+}
+
+// Some encoders retain the six-byte JPEG APP1 prefix.
+fn exif_orientation(exif: &[u8]) -> Option<Orientation> {
+    Orientation::from_exif_chunk(exif).or_else(|| Orientation::from_exif_chunk(exif.strip_prefix(b"Exif\0\0")?))
+}
+
 fn orientation(decoder: &mut impl ImageDecoder) -> Result<Orientation> {
     let value = decoder.orientation()?;
     if value == Orientation::NoTransforms
         && let Some(exif) = decoder.exif_metadata()?
-        && let Some(raw) = exif.strip_prefix(b"Exif\0\0")
-        && let Some(value) = Orientation::from_exif_chunk(raw)
+        && let Some(value) = exif_orientation(&exif)
     {
         return Ok(value);
     }
@@ -191,20 +232,6 @@ fn oriented(pixels: RgbaImage, orientation: Orientation) -> RgbaImage {
     let mut image = DynamicImage::ImageRgba8(pixels);
     image.apply_orientation(orientation);
     image.into_rgba8()
-}
-
-fn webp_frames(mut decoder: WebPDecoder<Cursor<Bytes>>) -> Result<Stream> {
-    let orientation = orientation(&mut decoder)?;
-    Ok(Box::new(decoder.into_frames().map(move |frame| {
-        let frame = frame?;
-        let delay = frame.delay();
-        Ok(Frame::from_parts(
-            oriented(frame.into_buffer(), orientation),
-            0,
-            0,
-            delay,
-        ))
-    })))
 }
 
 fn ico(data: &[u8]) -> Result<Media> {
