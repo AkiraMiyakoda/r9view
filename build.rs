@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=LIBHEIF_STATIC");
     let jpeg = pkg_config::Config::new()
         .cargo_metadata(false)
         .statik(false)
@@ -59,7 +60,7 @@ fn main() {
 fn bindings(name: &str, version: &str, headers: &str) -> bindgen::Builder {
     let lib = pkg_config::Config::new()
         .atleast_version(version)
-        .statik(false)
+        .statik(name == "libheif" && std::env::var_os("LIBHEIF_STATIC").is_some())
         .probe(name)
         .unwrap_or_else(|err| panic!("install {name} development files ({version} or newer): {err}"));
 

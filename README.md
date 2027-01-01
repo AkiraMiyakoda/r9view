@@ -41,6 +41,34 @@ cargo build --release --locked --bin r9view
 
 **Try the filters.** Press **Ctrl+3** to zoom to 300%, then drag the image until you can see the trees along the shoreline. Press **N** to cycle through filters. The status bar shows the zoom level and active filter. Right-click and choose **Upscale filter** to select one directly.
 
+### Build with an optional HEVC plugin
+
+For distribution builds, use the following steps in place of installing
+`libheif-dev` and `libheif-plugin-libde265`. Keep the other build dependencies.
+
+```sh
+sudo apt install cmake curl libde265-dev
+prefix="$PWD/target/heif"
+tools/build-heif.sh "$prefix"
+export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export LIBHEIF_STATIC=1
+export LIBHEIF_PLUGIN_PATH="$prefix/lib/libheif"
+cargo build --release --locked --bin r9view
+cargo test --locked
+LIBHEIF_PLUGIN_PATH="$(mktemp -d)" cargo test --locked --test formats missing_hevc_plugin -- --ignored
+```
+
+The script builds libheif 1.21.2 as a static library. Ship only
+`$prefix/lib/libheif/libheif-libde265.so` alongside the executable for HEVC.
+Install the plugin in `/usr/lib/r9view/libheif` for Debian packages. For an
+AppImage, set `LIBHEIF_PLUGIN_PATH` in the launcher to the absolute path of
+that directory inside the mounted AppDir. The build prefix is only for local tests.
+
+Only the plugin links to the system's `libde265.so.0`. Users can install
+`libde265-0` on Debian or Ubuntu to view HEVC images. Other formats work
+without it. Treat this runtime package as optional when generating package
+dependencies. The default Cargo build still uses the system libheif.
+
 ### Install for your user account
 
 To put the executable in Cargo's bin directory and add a desktop launcher, run:

@@ -90,6 +90,10 @@ unsafe extern "C" fn available(size: i64, data: *mut c_void) -> heif_reader_grow
 }
 
 fn check(err: heif_error) -> Result<()> {
+    if err.code == heif_error_Plugin_loading_error || err.subcode == heif_suberror_No_matching_decoder_installed {
+        return Err("No matching HEIF decoder. For HEVC, check libde265 (libde265-0 on Debian and Ubuntu) and the libheif plugin.".into());
+    }
+
     if err.code != heif_error_Ok {
         if err.message.is_null() {
             return Err(format!("HEIF error {} ({})", err.code, err.subcode).into());

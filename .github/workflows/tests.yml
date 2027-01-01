@@ -27,3 +27,6 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
       - run: cargo test --locked
+      - name: Check decoding without HEVC plugins
+        run: |
+          LIBHEIF_PLUGIN_PATH="$(mktemp -d)" cargo test --locked --test formats missing_hevc_plugin -- --ignored
