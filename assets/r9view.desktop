@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=r9view
+Exec=r9view %f
+Icon=r9view
+Terminal=false
+Categories=Graphics;Viewer;

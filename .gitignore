@@ -1,0 +1,41 @@
+# Cargo build artifacts and rustfmt backups. Keep Cargo.lock for reproducible builds.
+/target/
+*.rs.bk
+
+# Local profiling and coverage data
+*.profraw
+*.profdata
+/perf.data
+/perf.data.old
+/flamegraph.svg
+
+# Local run logs and generated verification results
+/*.log
+/results/
+
+# Python environment and caches for the fixture generator
+/.venv/
+__pycache__/
+*.pyc
+
+# Local editor settings, swap files and backups
+/.zed/
+/.idea/
+/.vscode/
+*.swp
+*.swo
+*~
+
+# Local agent settings and skills. Keep AGENTS.md under version control.
+/.codex/
+/.agents/
+
+# Local environment variables and credentials
+/.env
+/.env.*
+!/.env.example
+/.aws/
+
+# File manager metadata
+.DS_Store
+Thumbs.db

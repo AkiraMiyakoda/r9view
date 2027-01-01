@@ -1,0 +1,142 @@
+// Copyright © 2027 Akira Miyakoda
+//
+// This software is released under the MIT License.
+// https://opensource.org/licenses/MIT
+
+//! Opaque status strip below the image viewport.
+use std::path::Path;
+
+use egui::Painter;
+use i18n_embed_fl::fl;
+use winit::window::Theme;
+
+use super::paint;
+use crate::i18n::LOADER;
+use crate::view::Filter;
+use crate::view::ViewMode;
+
+#[derive(Clone)]
+pub struct Info {
+    pub position: Option<(usize, usize)>,
+    pub(crate) format: crate::formats::Format,
+    animated: bool,
+    extension: Option<String>,
+    size: String,
+}
+
+impl Info {
+    pub(crate) fn new(format: crate::formats::Format, path: &Path, animated: bool, bytes: usize) -> Self {
+        let extension = path
+            .extension()
+            .filter(|e| {
+                !e.is_empty()
+                    && !format
+                        .extensions()
+                        .iter()
+                        .any(|s| e.eq_ignore_ascii_case(std::ffi::OsStr::new(s)))
+            })
+            .map(|ext| ext.to_string_lossy().replace(char::is_control, "�"));
+        let size = if bytes < 1024 {
+            format!("{bytes} B")
+        } else {
+            let mut value = bytes as f64 / 1024.;
+            let mut unit = "KiB";
+            for larger in ["MiB", "GiB", "TiB", "PiB", "EiB"] {
+                if value < 1024. {
+                    break;
+                }
+                value /= 1024.;
+                unit = larger;
+            }
+            format!("{value:.1} {unit}")
+        };
+        Self {
+            position: None,
+            format,
+            animated,
+            extension,
+            size,
+        }
+    }
+
+    pub fn text(&self, (w, h): (u32, u32), (cw, ch): (u32, u32), mode: ViewMode, filter: Option<Filter>) -> String {
+        let zoom = 100. * mode.factor((cw, ch), (w, h));
+        let mut label = if self.animated {
+            fl!(LOADER, "status-animated", format = self.format.name())
+        } else {
+            self.format.name().to_owned()
+        };
+        if let Some(extension) = &self.extension {
+            label = fl!(
+                LOADER,
+                "status-extension",
+                label = label,
+                extension = extension.as_str()
+            );
+        }
+        if let Some((current, total)) = self.position {
+            label = format!("{current} / {total} | {label}");
+        }
+        let filter = filter.map_or_else(String::new, |f| format!(" | {f}"));
+        format!("{label} | {w} × {h} px | {zoom:.2}%{filter} | {}", self.size)
+    }
+}
+
+pub const HEIGHT: u32 = 24;
+pub fn open_hint() -> String {
+    let shortcut = crate::config::keymap::get().primary(crate::config::keymap::Action::Open);
+    if shortcut.is_empty() {
+        fl!(LOADER, "status-drop")
+    } else {
+        fl!(LOADER, "status-open", shortcut = shortcut)
+    }
+}
+
+pub fn content((w, h): (u32, u32), scale: f64) -> (u32, u32) {
+    if !crate::config::get().view.show_status_bar {
+        return (w, h);
+    }
+    let strip = (HEIGHT as f64 * scale * f64::from(crate::fonts::scale())).round() as u32;
+    (w, if h > strip { h - strip } else { h })
+}
+
+pub(crate) struct Status {
+    pub surface: (u32, u32),
+    pub y: u32,
+    pub scale: f32,
+    pub text: String,
+}
+
+impl Status {
+    pub fn show(&self, painter: &Painter, theme: Theme) {
+        let (w, h) = self.surface;
+        let rect = paint::rect((0, self.y, w, h - self.y), self.scale);
+        let painter = painter.with_clip_rect(rect);
+        let colors = paint::palette(theme);
+        painter.rect_filled(rect, 0, colors.status);
+        painter.text(
+            rect.left_center() + egui::vec2(10., 0.),
+            egui::Align2::LEFT_CENTER,
+            &self.text,
+            egui::FontId::proportional(13. * crate::fonts::scale()),
+            colors.status_text,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_position_precedes_metadata_when_known() {
+        let mut info = Info::new(crate::formats::Format::Png, Path::new("image.png"), false, 256);
+        let text = |info: &Info| info.text((640, 480), (800, 600), ViewMode::Actual, None);
+        let metadata = text(&info);
+        assert!(metadata.starts_with("PNG | "));
+        info.position = Some((3, 12));
+        assert_eq!(text(&info), format!("3 / 12 | {metadata}"));
+        info.position = None;
+        assert_eq!(text(&info), metadata);
+    }
+}

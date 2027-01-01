@@ -1,0 +1,150 @@
+# r9view
+
+r9view is a Linux image viewer for Wayland and X11. Its design goal is **Simple & Fast**.
+
+Browse a folder and press **Ctrl+1** to inspect an image at 100% zoom. At this zoom level, r9view renders images pixel for pixel, regardless of your desktop scaling setting.
+
+For fast zooming, r9view uses the GPU to scale and filter raster images. You can choose from six GPU-accelerated filters and set different filters for enlarging and reducing images.
+
+The interface supports English and Japanese and follows your desktop language by default.
+
+[![r9view displaying a frozen lake with Lanczos3 selected in the Upscale filter menu](assets/screenshots/upscale-filter.webp)](assets/screenshots/upscale-filter.png)
+
+## Build and run
+
+You'll need Rust 1.89 or newer with Cargo, a Wayland or X11 session, and a graphics driver that supports an 8-bit sRGB surface. r9view uses wgpu for rendering and XDG Desktop Portal for file dialogs.
+
+The release build has been verified on Ubuntu 26.04.1 LTS (x86-64). On Ubuntu, install the build dependencies and desktop libraries:
+
+```sh
+sudo apt install build-essential pkg-config cmake meson ninja-build nasm \
+  libfontconfig1-dev libfreetype-dev libwayland-dev libxkbcommon-dev \
+  libx11-6 libxcb1 libxcursor1 libxi6 libxrandr2 libxkbcommon-x11-0 \
+  libvulkan1 xdg-desktop-portal
+```
+
+Use the Vulkan driver and portal backend for your system. For example, many Intel and AMD systems use `mesa-vulkan-drivers`, and `xdg-desktop-portal-gtk` provides a GTK file chooser. Cargo builds libavif and dav1d from source.
+
+From the repository root, build r9view and open the sample photo:
+
+```sh
+cargo build --release --locked --bin r9view
+./target/release/r9view assets/screenshots/lake-1920.png
+```
+
+**Try the filters.** Press **Ctrl+3** to zoom to 300%, then drag the image until you can see the trees along the shoreline. Press **N** to cycle through filters. The status bar shows the zoom level and active filter. Right-click and choose **Upscale filter** to select one directly.
+
+### Install for your user account
+
+To put the executable in Cargo's bin directory and add a desktop launcher, run:
+
+```sh
+cargo install --locked --path . --bin r9view
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+install -Dm644 assets/icon.svg "$data_home/icons/hicolor/scalable/apps/r9view.svg"
+install -Dm644 assets/r9view.desktop "$data_home/applications/r9view.desktop"
+```
+
+The launcher runs `r9view` by name. Make sure your desktop session includes Cargo's bin directory (usually `~/.cargo/bin`) in its `PATH`.
+
+## Open images
+
+```sh
+r9view                         # Start with an empty window
+r9view photo.jpg               # Open a file and browse its neighbors
+r9view ~/Pictures              # Browse one folder, excluding subfolders
+r9view --x11 photo.jpg         # Use X11 or XWayland
+r9view --wayland photo.jpg     # Use native Wayland
+```
+
+By default, r9view prefers Wayland when available and otherwise uses X11. You can also drop a file or folder onto the window. Folders use natural filename order by default, so `photo2.jpg` comes before `photo10.jpg`.
+
+### Default controls
+
+| Action | Input |
+| --- | --- |
+| Open a file | Ctrl+O |
+| Previous / next image | ← / → or wheel up / down |
+| Fit the entire image to the window | Ctrl+0 |
+| View at 100% (1:1 pixels) | Ctrl+1 |
+| Zoom to 200% through 900% | Ctrl+2 through Ctrl+9 |
+| Zoom in / out | Ctrl+wheel |
+| Pan an oversized image | Left or middle drag |
+| Scroll horizontally | Shift+wheel |
+| Cycle the active filter | N |
+| Pause / resume animation | Space |
+| Copy the image | Ctrl+C |
+| Show the file in its folder | Ctrl+Shift+O |
+| Save a rotated or flipped image | Ctrl+Shift+S |
+| Open the menu | Right-click |
+| Quit | Esc |
+
+To drag the original file into another application, hold **Ctrl** while dragging with the left mouse button. A plain left drag also works when the image fits in the window.
+
+### Zoom and filters
+
+**100% zoom (Ctrl+1)** maps each image pixel to one pixel in the window buffer. Even at 200% desktop scaling, a 640 × 480 image occupies 640 × 480 buffer pixels. With fractional scaling, the desktop compositor may rescale the window before it reaches the screen.
+
+**Fit** scales the image up or down to fill the available space while preserving its aspect ratio. Choose **Shrink only** from the zoom menu to keep smaller images at their original size.
+
+Both scaling directions default to **Lanczos3**. Other choices are Nearest, Bilinear, Area, Bicubic (Catmull-Rom), and Bicubic (Mitchell). Pressing **N** changes only the filter for the current direction. At 100% or when viewing SVGs, no resampling filter is active.
+
+### Rotate, flip, and export
+
+Right-click and use **Rotate** or **Flip** under **Edit**. Choose **Reset** to undo all orientation changes. Opening another image also clears them. The original file stays unchanged unless you explicitly overwrite it.
+
+**Save As** becomes available when the orientation differs from the original. It exports the entire image, independent of zoom and display filters. PNG and lossless WebP preserve transparency. JPEG fills transparent areas with the configured background color.
+
+Animations export as a single frame and SVGs as raster images at their intrinsic size. Exports omit the original EXIF metadata and ICC profile.
+
+## Supported formats
+
+| Format | What r9view displays |
+| --- | --- |
+| JPEG, BMP | Still image |
+| PNG, WebP, AVIF, JPEG XL | Still images and animations, including APNG |
+| GIF | Animation if loop information is present, otherwise the first frame |
+| HEIC, HEIF | Primary image or the first frame of a sequence |
+| TIFF | First page |
+| ICO | Largest image by pixel count, preferring higher color depth in a tie |
+| SVG | Static rendering using system fonts |
+
+## Configuration
+
+On first launch, r9view creates [config.toml](assets/config.toml) and [keymap.toml](assets/keymap.toml) in `$XDG_CONFIG_HOME/r9view/`, normally `~/.config/r9view/`. Edit these files and restart r9view to apply changes. The **General…** and **Key Bindings…** dialogs are not yet implemented.
+
+r9view stores window state separately in `$XDG_STATE_HOME/r9view/window.toml`, normally `~/.local/state/r9view/window.toml`.
+
+For example, to enlarge pixel art with sharp edges and use area averaging for smaller previews, update the existing `[view]` section in `config.toml`:
+
+```toml
+[view]
+upscale_filter = "nearest"
+downscale_filter = "area"
+```
+
+To add Page Up and Page Down for folder navigation, replace these entries in `keymap.toml`:
+
+```toml
+previous_image = ["ArrowLeft", "PageUp", "WheelUp"]
+next_image = ["ArrowRight", "PageDown", "WheelDown"]
+```
+
+Each array replaces the default bindings for that action. Use `[]` to unbind an action. Assign each input to only one action. If the keymap is invalid, r9view reports the error on stderr and uses the default bindings for that session.
+
+Run `r9view --write-config` to create both files or fill in missing defaults and print their paths without opening a window. This command can reset invalid settings to their defaults. It refuses to overwrite malformed TOML or an invalid keymap.
+
+## Development
+
+Run the checks from the repository root:
+
+```sh
+cargo check --locked --all-targets
+cargo test --locked
+```
+
+See [Translating r9view](TRANSLATING.md) to add another language.
+
+## License
+
+r9view is available under the [MIT License](LICENSE.md). The bundled [Tabler Icons](assets/tabler-icons/LICENSE) also use the MIT License. The [sample photograph](assets/screenshots/SOURCE.md) is available under CC0 1.0.

@@ -1,0 +1,620 @@
+// Copyright © 2027 Akira Miyakoda
+//
+// This software is released under the MIT License.
+// https://opensource.org/licenses/MIT
+
+//! One independent decode stream per image. The UI never waits for a frame.
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{self};
+use std::thread;
+use std::time::Instant;
+
+use image::RgbaImage;
+
+use super::animation::Media;
+use super::animation::Playback;
+use super::animation::Replay;
+use super::animation::TimedFrame;
+use crate::formats;
+use crate::formats::Prepared;
+use crate::status::Info;
+use crate::system::Stamp;
+use crate::system::stamp;
+
+type Size = (u32, u32);
+enum Request {
+    Activate,
+    Next,
+    Svg(Size),
+}
+
+pub enum Decoded {
+    SvgReady(Size),
+    SvgFrame(std::result::Result<Arc<RgbaImage>, String>),
+    Loaded {
+        first: Arc<RgbaImage>,
+        svg_size: Option<Size>,
+        info: Info,
+        playback: Option<Playback>,
+    },
+    Next(Option<TimedFrame>),
+    PlaybackFailed(String),
+    Failed(String),
+}
+
+// Keep the event-loop proxy inside the worker until shutdown joins it.
+pub struct Decoder {
+    document: Arc<OnceLock<formats::Svg>>,
+    snapshot: Arc<Mutex<Option<Snapshot>>>,
+    request: Option<SyncSender<Request>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+/// Disconnect replaced decoders immediately, but only join finished threads
+/// during normal operation. Dropping the collection joins any remaining workers.
+#[derive(Default)]
+pub struct RetiredDecoders(Vec<Decoder>);
+
+impl RetiredDecoders {
+    pub fn retire(&mut self, mut decoder: Decoder) {
+        drop(decoder.request.take());
+        self.0.push(decoder);
+    }
+
+    /// Returns true while there are workers left to collect.
+    pub fn reap(&mut self) -> bool {
+        self.0.retain(|d| d.worker.as_ref().is_some_and(|w| !w.is_finished()));
+        !self.0.is_empty()
+    }
+
+    pub fn shutdown(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// A displayed image without a running worker or a live playback clock.
+pub struct Snapshot {
+    stamp: Stamp,
+    first: Arc<RgbaImage>,
+    document: Option<formats::Svg>,
+    replay: Option<Replay>,
+    info: Info,
+}
+
+impl Snapshot {
+    pub fn bytes(&self) -> usize {
+        if let Some(replay) = &self.replay {
+            return replay.bytes(&self.first);
+        }
+        let document = if self.document.is_some() {
+            self.stamp.len as usize
+        } else {
+            0
+        };
+        self.first.as_raw().len().saturating_add(document)
+    }
+}
+
+fn timed<T, E>(path: &Path, source: &str, stage: &str, operation: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let start = Instant::now();
+    let result = operation();
+    let ms = start.elapsed().as_secs_f64() * 1000.0;
+    let status = if result.is_ok() { "ok" } else { "failed" };
+    // A closed stdout pipe must not terminate the decoder worker.
+    let _ = writeln!(std::io::stdout(), "[{source}] {stage} {status} {ms:.2} ms {path:?}");
+    result
+}
+
+fn read(path: &Path, source: &str) -> crate::Result<(Prepared, Info)> {
+    let bytes = timed(path, source, "read", || std::fs::read(path))?;
+    let len = bytes.len();
+    let (image, format) = timed(path, source, "decode", || formats::prepare(bytes.into()))?;
+    let animated = matches!(&image, Prepared::Raster(media) if media.animation.is_some());
+    Ok((image, Info::new(format, path, animated, len)))
+}
+
+type Ready = Box<dyn FnOnce(usize) -> bool + Send>;
+
+impl Decoder {
+    pub fn spawn(path: PathBuf, emit: impl Fn(Decoded) -> bool + Send + 'static) -> std::io::Result<Self> {
+        Self::start(path, None, None, emit)
+    }
+
+    /// Prepare on the decoder thread, then park until selected or retired.
+    pub fn prefetch(
+        path: PathBuf, ready: impl FnOnce(usize) -> bool + Send + 'static,
+        emit: impl Fn(Decoded) -> bool + Send + 'static,
+    ) -> std::io::Result<Self> {
+        Self::start(path, Some(Box::new(ready)), None, emit)
+    }
+
+    pub fn activate(&self) -> crate::Result<()> {
+        self.send(Request::Activate)
+    }
+
+    /// Detach the displayed data before retiring the worker. A new worker
+    /// will revalidate the file and use a fresh event ID on the next visit.
+    pub fn take_snapshot(&self) -> Option<Snapshot> {
+        self.snapshot.lock().ok()?.take()
+    }
+
+    pub fn restore(
+        path: PathBuf, saved: Snapshot, emit: impl Fn(Decoded) -> bool + Send + 'static,
+    ) -> std::io::Result<Self> {
+        Self::start(path, None, Some(saved), emit)
+    }
+
+    fn start(
+        path: PathBuf, ready: Option<Ready>, saved: Option<Snapshot>, emit: impl Fn(Decoded) -> bool + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (request, requests) = mpsc::sync_channel(1);
+        let snapshot = Arc::new(Mutex::new(None));
+        let shared = snapshot.clone();
+        let document = Arc::new(OnceLock::new());
+        let export = document.clone();
+        let worker = thread::Builder::new().name("image-decode".into()).spawn(move || {
+            let mut loaded = None;
+            let mut rendered = None;
+            let mut before = stamp(&path);
+            if let Some(saved) = saved.filter(|saved| Some(saved.stamp) == before) {
+                let _ = writeln!(std::io::stdout(), "[display] reuse history {path:?}");
+                let prepared = if let Some(svg) = saved.document {
+                    rendered = Some(saved.first);
+                    Prepared::Svg(svg)
+                } else {
+                    let animation = saved.replay.map(|replay| replay.restart(&saved.first));
+                    Prepared::Raster(Media {
+                        first: saved.first,
+                        animation,
+                    })
+                };
+                loaded = Some(Ok((prepared, saved.info)));
+            } else if let Some(ready) = ready {
+                if before.is_some_and(|file| file.len <= crate::config::image_cache_limit() as u64) {
+                    loaded = Some(read(&path, "prefetch"));
+                }
+
+                // A navigation request can arrive before decoding finishes. In
+                // that case Activate is already queued and no work is repeated.
+                let cost = match (&loaded, before) {
+                    (Some(Ok((Prepared::Raster(media), _))), Some(file)) => media.prefetched_bytes(file.len as usize),
+                    (Some(Ok((Prepared::Svg(_), _))), Some(file)) => file.len as usize,
+                    _ => 0,
+                };
+                if !ready(cost) || !matches!(requests.recv(), Ok(Request::Activate)) {
+                    return;
+                }
+
+                let now = stamp(&path);
+                if before != now {
+                    before = now;
+                    loaded = None;
+                } else if matches!(loaded, Some(Ok(_))) {
+                    let _ = writeln!(std::io::stdout(), "[display] reuse prefetch {path:?}");
+                }
+            }
+
+            let (prepared, info) = match loaded.unwrap_or_else(|| read(&path, "display")) {
+                Ok(data) => data,
+                Err(e) => {
+                    emit(Decoded::Failed(format!("{}: {e}", path.display())));
+                    return;
+                }
+            };
+            let (media, document) = match prepared {
+                Prepared::Raster(media) => (media, None),
+                Prepared::Svg(svg) => {
+                    if !emit(Decoded::SvgReady(svg.dimensions())) {
+                        return;
+                    }
+                    let Ok(Request::Svg(size)) = requests.recv() else {
+                        return;
+                    };
+                    let pixels = rendered.filter(|p| p.dimensions() == size).map_or_else(
+                        || timed(&path, "display", "render-svg", || svg.render(size)).map(Arc::new),
+                        Ok,
+                    );
+                    match pixels {
+                        Ok(first) => (Media { first, animation: None }, Some(svg)),
+                        Err(e) => {
+                            emit(Decoded::Failed(format!("{}: {e}", path.display())));
+                            return;
+                        }
+                    }
+                }
+            };
+            if let Some(svg) = &document {
+                let _ = export.set(svg.clone());
+            }
+
+            if let Some(stamp) = before {
+                let saved = Snapshot {
+                    stamp,
+                    first: media.first.clone(),
+                    document: document.clone(),
+                    replay: media.animation.as_ref().map(Replay::new),
+                    info: info.clone(),
+                };
+                if saved.bytes() <= crate::config::image_cache_limit() {
+                    *shared.lock().unwrap() = Some(saved);
+                }
+            }
+            let (playback, animation) = media.animation.unzip();
+            if !emit(Decoded::Loaded {
+                first: media.first,
+                svg_size: document.as_ref().map(|svg| svg.dimensions()),
+                info,
+                playback,
+            }) {
+                return;
+            }
+
+            if let Some(svg) = document {
+                while let Ok(Request::Svg(size)) = requests.recv() {
+                    let frame = svg.render(size).map(Arc::new).map_err(|e| e.to_string());
+                    if let Ok(pixels) = &frame
+                        && let Some(saved) = shared.lock().unwrap().as_mut()
+                    {
+                        saved.first = pixels.clone();
+                    }
+
+                    if !emit(Decoded::SvgFrame(frame)) {
+                        break;
+                    }
+                }
+                return;
+            }
+            let Some(mut animation) = animation else {
+                return;
+            };
+            while let Ok(Request::Next) = requests.recv() {
+                let cached = animation.is_cached();
+                let frame = animation.read_next();
+                if !cached
+                    && animation.is_cached()
+                    && let Some(saved) = shared.lock().unwrap().as_mut()
+                    && let Some(replay) = &mut saved.replay
+                {
+                    replay.complete(&animation);
+                }
+
+                match frame {
+                    Ok(Some(frame)) => {
+                        if !emit(Decoded::Next(Some(frame))) {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        emit(Decoded::Next(None));
+                        break;
+                    }
+                    Err(e) => {
+                        emit(Decoded::PlaybackFailed(format!("{}: {e}", path.display())));
+                        break;
+                    }
+                }
+            }
+        })?;
+        Ok(Self {
+            document,
+            snapshot,
+            request: Some(request),
+            worker: Some(worker),
+        })
+    }
+
+    // Only the consumption of a ready frame grants another decode.
+    pub fn request_next(&self) -> crate::Result<()> {
+        self.send(Request::Next)
+    }
+
+    pub fn export(
+        &self, pixels: Arc<RgbaImage>, orientation: crate::render::Orientation, info: &Info,
+    ) -> super::save::Image {
+        super::save::Image::new(pixels, self.document.get().cloned(), orientation, info.format)
+    }
+
+    pub fn request_svg(&self, size: Size) -> crate::Result<()> {
+        self.send(Request::Svg(size))
+    }
+
+    fn send(&self, request: Request) -> crate::Result<()> {
+        self.request
+            .as_ref()
+            .ok_or("decoder stopped")?
+            .try_send(request)
+            .map_err(|e| format!("decoder: {e}").into())
+    }
+
+    pub fn shutdown(&mut self) {
+        // Disconnect first so a worker blocked in recv can finish.
+        drop(self.request.take());
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            eprintln!("image-decode thread panicked during shutdown");
+        }
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn activation_reloads_changed_file() -> crate::Result<()> {
+        let path = std::env::temp_dir().join(format!("r9view-prefetch-{}.png", std::process::id()));
+        let mut file = std::fs::File::create_new(&path)?;
+        std::io::copy(&mut std::fs::File::open("tests/fixtures/checker.png")?, &mut file)?;
+        drop(file);
+        let (ready, sizes) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let decoder = Decoder::prefetch(
+            path.clone(),
+            move |n| ready.send(n).is_ok(),
+            move |e| tx.send(e).is_ok(),
+        )?;
+        assert_eq!(sizes.recv_timeout(TIMEOUT)?, 512 * 512 * 4);
+        std::fs::copy("tests/fixtures/oriented.jpg", &path)?;
+        decoder.activate()?;
+        let event = rx.recv_timeout(TIMEOUT)?;
+        std::fs::remove_file(path)?;
+        let Decoded::Loaded { first, .. } = event else {
+            panic!("expected updated file")
+        };
+        assert_eq!(first.dimensions(), (320, 480));
+        Ok(())
+    }
+
+    #[test]
+    fn history_revalidates_updated_and_deleted_files() -> crate::Result<()> {
+        let path = std::env::temp_dir().join(format!("r9view-history-{}.png", std::process::id()));
+        let mut file = std::fs::File::create_new(&path)?;
+        std::io::copy(&mut std::fs::File::open("tests/fixtures/checker.png")?, &mut file)?;
+        drop(file);
+        let (tx, rx) = mpsc::channel();
+        let decoder = Decoder::spawn(path.clone(), move |e| tx.send(e).is_ok())?;
+        assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Loaded { .. }));
+        let saved = decoder.take_snapshot().unwrap();
+        std::fs::copy("tests/fixtures/oriented.jpg", &path)?;
+        let (tx, rx) = mpsc::channel();
+        let updated = Decoder::restore(path.clone(), saved, move |e| tx.send(e).is_ok())?;
+        let Decoded::Loaded { first, .. } = rx.recv_timeout(TIMEOUT)? else {
+            panic!("missing replacement")
+        };
+        assert_eq!(first.dimensions(), (320, 480));
+        std::fs::remove_file(&path)?;
+        let (tx, rx) = mpsc::channel();
+        let _deleted = Decoder::restore(path, updated.take_snapshot().unwrap(), move |e| tx.send(e).is_ok())?;
+        assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Failed(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn prefetched_svg_waits_for_display_size() -> crate::Result<()> {
+        let (ready, sizes) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let decoder = Decoder::prefetch(
+            "tests/fixtures/formats/embedded.svg".into(),
+            move |n| ready.send(n).is_ok(),
+            move |e| tx.send(e).is_ok(),
+        )?;
+        assert!(sizes.recv_timeout(TIMEOUT)? > 0);
+        assert!(rx.try_recv().is_err());
+        decoder.activate()?;
+        assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::SvgReady(_)));
+        decoder.request_svg((120, 90))?;
+        let Decoded::Loaded { first, .. } = rx.recv_timeout(TIMEOUT)? else {
+            panic!("expected rendered SVG")
+        };
+        assert_eq!(first.dimensions(), (120, 90));
+        let mut worker = decoder;
+        for size in [(120, 90), (80, 60)] {
+            let (tx, rx) = mpsc::channel();
+            worker = Decoder::restore(
+                "tests/fixtures/formats/embedded.svg".into(),
+                worker.take_snapshot().unwrap(),
+                move |e| tx.send(e).is_ok(),
+            )?;
+            assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::SvgReady(_)));
+            worker.request_svg(size)?;
+            let Decoded::Loaded { first: pixels, .. } = rx.recv_timeout(TIMEOUT)? else {
+                panic!("expected SVG")
+            };
+            assert_eq!(pixels.dimensions(), size);
+            assert_eq!(Arc::ptr_eq(&first, &pixels), size == (120, 90));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn failed_prefetch_is_silent_until_selected() -> crate::Result<()> {
+        let (ready, sizes) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let decoder = Decoder::prefetch(
+            "Cargo.toml".into(),
+            move |n| ready.send(n).is_ok(),
+            move |e| tx.send(e).is_ok(),
+        )?;
+        assert_eq!(sizes.recv_timeout(TIMEOUT)?, 0);
+        assert!(rx.try_recv().is_err());
+        decoder.activate()?;
+        assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Failed(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn static_files_decode_on_worker() {
+        for (name, size) in [
+            ("tests/fixtures/checker.png", (512, 512)),
+            ("tests/fixtures/oriented.jpg", (320, 480)),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let _worker = Decoder::spawn(name.into(), move |event| {
+                tx.send((thread::current().id(), event)).is_ok()
+            })
+            .unwrap();
+            let (id, event) = rx.recv_timeout(TIMEOUT).unwrap();
+            assert_ne!(id, thread::current().id());
+            let Decoded::Loaded {
+                first, playback: None, ..
+            } = event
+            else {
+                panic!("expected still image")
+            };
+            assert_eq!(first.dimensions(), size);
+            assert!(matches!(
+                rx.recv_timeout(TIMEOUT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
+        }
+    }
+
+    #[test]
+    fn error_reaches_caller() {
+        let (tx, rx) = mpsc::channel();
+        let _worker = Decoder::spawn("Cargo.toml".into(), move |event| tx.send(event).is_ok()).unwrap();
+        let Decoded::Failed(message) = rx.recv_timeout(TIMEOUT).unwrap() else {
+            panic!("expected a decode failure");
+        };
+        assert_eq!(message, "Cargo.toml: Unsupported format");
+    }
+
+    #[test]
+    fn truncated_gif_reports_playback_failure_after_two_frames() -> crate::Result<()> {
+        let path = std::env::temp_dir().join(format!("r9view-truncated-{}.gif", std::process::id()));
+        // The first two frames are complete, but the third is truncated.
+        std::fs::File::create_new(&path)?.write_all(&include_bytes!("../../tests/fixtures/bounce.gif")[..2100])?;
+        let (tx, rx) = mpsc::channel();
+        let worker = Decoder::spawn(path.clone(), move |event| tx.send(event).is_ok())?;
+        let loaded = rx.recv_timeout(TIMEOUT);
+        std::fs::remove_file(&path)?;
+        let Decoded::Loaded {
+            playback: Some(mut playback),
+            ..
+        } = loaded?
+        else {
+            panic!("expected a playable GIF");
+        };
+        playback.start(Instant::now());
+        playback.advance(playback.deadline().unwrap()).unwrap();
+        worker.request_next()?;
+        assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::PlaybackFailed(message)
+            if message.contains(&path.display().to_string())));
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn slow_decoder_pause_and_shutdown() {
+        let (tx, rx) = mpsc::channel();
+        let worker = Decoder::spawn("tests/fixtures/bounce.gif".into(), move |event| tx.send(event).is_ok()).unwrap();
+        let Decoded::Loaded {
+            playback: Some(mut p), ..
+        } = rx.recv_timeout(TIMEOUT).unwrap()
+        else {
+            panic!("expected GIF")
+        };
+        let start = Instant::now();
+        p.start(start);
+        let due = p.deadline().unwrap();
+        p.advance(due).unwrap();
+        // Simulate a late frame by withholding the next request.
+        let late = due + Duration::from_secs(1);
+        assert!(p.advance(late).is_none());
+        assert!(p.deadline().is_none());
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        worker.request_next().unwrap();
+        p.toggle_pause(late);
+        let Decoded::Next(Some(frame)) = rx.recv_timeout(TIMEOUT).unwrap() else {
+            panic!("expected next GIF frame")
+        };
+        p.supply(frame);
+        assert!(p.deadline().is_none());
+        assert!(p.advance(late).is_none());
+        p.toggle_pause(late);
+        assert!(p.advance(late).is_some());
+        assert!(p.deadline().is_none());
+        drop(worker);
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn retirement_does_not_wait_for_an_in_flight_frame() -> crate::Result<()> {
+        let (tx, rx) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let decoder = Decoder::spawn("tests/fixtures/bounce.gif".into(), move |event| {
+            let next = matches!(event, Decoded::Next(Some(_)));
+            if tx.send(event).is_err() {
+                return false;
+            }
+
+            if next {
+                // Hold the worker until the caller has retired it and reaped its peers.
+                return blocked.recv_timeout(TIMEOUT).is_ok();
+            }
+            true
+        })?;
+        assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Loaded { .. }));
+        decoder.request_next()?;
+        assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Next(Some(_))));
+
+        let mut retired = RetiredDecoders::default();
+        retired.retire(decoder);
+        assert!(retired.reap());
+
+        let (tx, idle) = mpsc::channel();
+        let peer = Decoder::spawn("tests/fixtures/bounce.gif".into(), move |event| tx.send(event).is_ok())?;
+        assert!(matches!(idle.recv_timeout(TIMEOUT)?, Decoded::Loaded { .. }));
+        retired.retire(peer);
+        let deadline = Instant::now() + TIMEOUT;
+        while retired.0.len() > 1 {
+            assert!(retired.reap());
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        release.send(())?;
+        retired.shutdown();
+        assert!(!retired.reap());
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_joins_pending_decode_and_releases_callback() {
+        for _ in 0..32 {
+            let (tx, rx) = mpsc::channel();
+            let mut decoder =
+                Decoder::spawn("tests/fixtures/bounce.gif".into(), move |event| tx.send(event).is_ok()).unwrap();
+            assert!(matches!(rx.recv_timeout(TIMEOUT), Ok(Decoded::Loaded { .. })));
+            decoder.request_next().unwrap();
+            decoder.shutdown();
+            assert!(matches!(rx.try_recv(), Ok(Decoded::Next(Some(_)))));
+            assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+            assert!(decoder.request_next().is_err());
+            decoder.shutdown();
+        }
+    }
+}

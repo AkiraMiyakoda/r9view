@@ -1,0 +1,867 @@
+// Copyright © 2027 Akira Miyakoda
+//
+// This software is released under the MIT License.
+// https://opensource.org/licenses/MIT
+
+//! Event loop and coordination between the window, decoder and file selection.
+mod cli;
+mod folder;
+mod prefetch;
+
+use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+use std::time::Instant;
+
+use i18n_embed_fl::fl;
+use r9view::Result;
+use r9view::decoder::Decoded;
+use r9view::decoder::Decoder;
+use r9view::decoder::RetiredDecoders;
+use r9view::decoder::Snapshot;
+use r9view::i18n::LOADER;
+use r9view::view::Direction;
+use winit::application::ApplicationHandler;
+use winit::event::WindowEvent;
+use winit::event_loop::ActiveEventLoop;
+use winit::event_loop::ControlFlow;
+use winit::event_loop::EventLoopProxy;
+use winit::window::Theme;
+use winit::window::WindowId;
+
+pub(crate) use self::cli::Cli;
+use self::folder::Folder;
+use self::folder::FolderScans;
+use self::prefetch::Prefetch;
+use crate::platform::Backend;
+use crate::platform::Desktop;
+use crate::platform::DesktopEvent;
+use crate::platform::Event;
+use crate::platform::{self};
+use crate::window::Command;
+use crate::window::View;
+use crate::window::{self};
+
+enum Load {
+    File,
+    Folder(Folder),
+    Navigate { direction: Direction, remaining: usize },
+}
+
+impl Load {
+    fn navigate(folder: &Folder, origin: &Path, direction: Direction) -> Option<(PathBuf, Self)> {
+        let path = folder.adjacent(origin, direction)?;
+        // The first candidate is already selected. Only a listed origin
+        // occupies another slot in this snapshot.
+        let remaining = if folder.skip_errors() {
+            folder.len() - 1 - usize::from(folder.contains(origin))
+        } else {
+            0
+        };
+        Some((path, Self::Navigate { direction, remaining }))
+    }
+
+    fn retry(&mut self, path: &Path, current: Option<&Folder>) -> Option<PathBuf> {
+        match self {
+            Self::Folder(folder) if folder.skip_errors() => folder.step(path, Direction::Next, false),
+            Self::File | Self::Folder(_) => None,
+            Self::Navigate { direction, remaining } => {
+                *remaining = remaining.checked_sub(1)?;
+                current?.adjacent(path, *direction)
+            }
+        }
+    }
+}
+
+enum Message {
+    Desktop(DesktopEvent),
+    Image(u64, Decoded),
+    Dropped(std::result::Result<(PathBuf, Option<Folder>), String>),
+    Scanned(u64, std::io::Result<Folder>),
+    Prefetched(u64, usize),
+}
+
+struct Source {
+    id: u64,
+    path: PathBuf,
+    decoder: Decoder,
+}
+
+impl Source {
+    fn start(path: PathBuf, id: u64, proxy: &EventLoopProxy<Message>, saved: Option<Snapshot>) -> Result<Self> {
+        let tx = proxy.clone();
+        let emit = move |event| tx.send_event(Message::Image(id, event)).is_ok();
+        let decoder = match saved {
+            Some(saved) => Decoder::restore(path.clone(), saved, emit)?,
+            None => Decoder::spawn(path.clone(), emit)?,
+        };
+        Ok(Self { id, path, decoder })
+    }
+}
+
+struct App {
+    theme: Option<Theme>,
+    desktop: Option<Desktop>,
+    initial_window: Option<window::InitialWindow>,
+    proxy: EventLoopProxy<Message>,
+    current: Option<Source>,
+    next_id: u64,
+    prefetch: Prefetch,
+    folder_scans: FolderScans,
+    queued_navigation: Option<Direction>,
+    retired: RetiredDecoders,
+    pending: Option<(Source, Load)>,
+    folder: Option<Folder>,
+    scan: Option<std::thread::JoinHandle<()>>,
+    choosing: bool,
+    view: Option<View>,
+    // Native popups in the view must be dropped before their display.
+    backend: Box<dyn Backend>,
+    error: Option<Box<dyn std::error::Error>>,
+}
+
+impl App {
+    fn install_view(&mut self, events: &ActiveEventLoop, result: Result<View>) {
+        match result {
+            Ok(mut view) => {
+                if let Some(theme) = self.theme {
+                    view.set_theme(theme);
+                }
+                self.view = Some(view);
+            }
+            Err(e) => {
+                self.error = Some(e);
+                events.exit();
+            }
+        }
+    }
+
+    fn replace_source(&mut self, source: Source) {
+        if let Some(previous) = self.current.replace(source) {
+            self.prefetch.remember(previous, &mut self.retired);
+        }
+    }
+
+    fn svg_ready(&mut self, events: &ActiveEventLoop, id: u64, intrinsic: (u32, u32)) -> Result<()> {
+        if let Some((source, _)) = self.pending.as_ref().filter(|(s, _)| s.id == id) {
+            let view = self.view.as_ref().ok_or("missing active window")?;
+            source.decoder.request_svg(view.svg_target(intrinsic))
+        } else if let Some(current) = self.current.as_ref().filter(|s| s.id == id) {
+            let window = self.initial_window.insert(View::window(events, self.backend.as_ref())?);
+            current.decoder.request_svg(window::svg_target(
+                &window.window,
+                r9view::config::get().view.mode,
+                intrinsic,
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn source_changed(&mut self) {
+        let Some(source) = &self.current else { return };
+        if let Some(view) = &mut self.view {
+            let position = self.folder.as_ref().and_then(|folder| folder.position(&source.path));
+            let available = |direction| {
+                self.folder
+                    .as_ref()
+                    .is_none_or(|folder| folder.adjacent(&source.path, direction).is_some())
+            };
+            view.set_navigation(
+                position,
+                r9view::menu::Navigation {
+                    previous: available(Direction::Previous),
+                    next: available(Direction::Next),
+                },
+            );
+        }
+        self.prefetch
+            .plan(self.folder.as_ref(), &source.path, &mut self.retired);
+        if self.folder.is_none() {
+            self.scan_folder();
+        }
+    }
+
+    fn scan_folder(&mut self) {
+        let Some(source) = &self.current else { return };
+        let id = source.id;
+        let tx = self.proxy.clone();
+        if let Err(e) = self.folder_scans.start(id, &source.path, move |result| {
+            let _ = tx.send_event(Message::Scanned(id, result));
+        }) && self.queued_navigation.take().is_some()
+        {
+            self.open_error(e.to_string());
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.choosing || self.pending.is_some() || self.scan.is_some() || self.queued_navigation.is_some()
+    }
+
+    fn load(&mut self, path: PathBuf, load: Load) {
+        if matches!(load, Load::Navigate { .. })
+            && let Some(source) = self.prefetch.take(&path)
+        {
+            if source.decoder.activate().is_ok() {
+                self.pending = Some((source, load));
+                return;
+            }
+            self.retired.retire(source.decoder);
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let saved = self.prefetch.take_history(&path);
+        match Source::start(path, id, &self.proxy, saved) {
+            Ok(source) => self.pending = Some((source, load)),
+            Err(e) => self.open_error(e.to_string()),
+        }
+    }
+
+    fn navigate(&mut self, direction: Direction) {
+        if self.busy() {
+            return;
+        }
+
+        let Some(current) = &self.current else { return };
+        if let Some(folder) = &self.folder
+            && !self.folder_scans.pending(current.id)
+        {
+            if let Some((path, load)) = Load::navigate(folder, &current.path, direction) {
+                self.load(path, load);
+            }
+            return;
+        }
+        self.queued_navigation = Some(direction);
+        self.scan_folder();
+    }
+
+    fn command(&mut self, events: &ActiveEventLoop, command: Command) {
+        let Some(view) = &mut self.view else { return };
+        match command {
+            Command::Exit if self.backend.cancel_drag() => {}
+            Command::Exit => events.exit(),
+            Command::Drag => {
+                let window = view.parent_window().id();
+                if let Err(e) = self.start_drag(window) {
+                    self.show_error(fl!(LOADER, "error-drag", reason = e.to_string()));
+                }
+            }
+            Command::Navigate(direction) => self.navigate(direction),
+            Command::Open => self.open_dialog(),
+            Command::Copy(pixels, orientation) => self.copy(pixels, orientation),
+            Command::SaveAs => self.save_as(),
+            Command::ShowInFolder => {
+                let Some(current) = &self.current else { return };
+                if let Some(desktop) = &self.desktop {
+                    desktop.show_in_folder(view.parent_window(), &current.path);
+                } else {
+                    self.show_error(fl!(LOADER, "error-reveal-init"));
+                }
+            }
+            Command::Redraw => {
+                if let Err(e) = view.redraw(self.current.as_ref().map(|s| (s.path.as_path(), &s.decoder))) {
+                    self.error = Some(e);
+                    events.exit();
+                }
+            }
+        }
+    }
+
+    fn start_drag(&mut self, window: WindowId) -> Result<()> {
+        let Some(current) = &self.current else { return Ok(()) };
+        if self.busy() {
+            return Ok(());
+        }
+
+        self.backend.start_drag(window, &current.path)
+    }
+
+    fn dropped(&mut self, path: PathBuf) {
+        if self.busy() {
+            return;
+        }
+
+        if let Some(view) = &mut self.view {
+            view.dismiss();
+        }
+        self.scan_path(move || Message::Dropped(Folder::resolve(path).map_err(|e| e.to_string())));
+    }
+
+    fn scan_path(&mut self, scan: impl FnOnce() -> Message + Send + 'static) {
+        let tx = self.proxy.clone();
+        match std::thread::Builder::new().name("folder-scan".into()).spawn(move || {
+            let _ = tx.send_event(scan());
+        }) {
+            Ok(worker) => self.scan = Some(worker),
+            Err(e) => self.open_error(e.to_string()),
+        }
+    }
+
+    fn finish_scan(&mut self) {
+        if let Some(worker) = self.scan.take() {
+            let _ = worker.join();
+        }
+    }
+
+    fn open_error(&mut self, message: String) {
+        self.show_error(fl!(LOADER, "error-open", reason = message));
+    }
+
+    fn show_error(&mut self, message: String) {
+        eprintln!("{message}");
+        if let Some(view) = &mut self.view {
+            view.show_toast(message);
+        }
+    }
+
+    fn copy(&mut self, pixels: std::sync::Arc<image::RgbaImage>, orientation: r9view::render::Orientation) {
+        if let Err(e) = self.backend.copy(pixels, orientation) {
+            self.show_error(fl!(LOADER, "error-copy", reason = e.to_string()));
+        }
+    }
+
+    fn save_as(&mut self) {
+        if self.busy() {
+            return;
+        }
+
+        let (Some(source), Some(view)) = (&self.current, &self.view) else {
+            return;
+        };
+        let Some(desktop) = &self.desktop else {
+            self.show_error(fl!(LOADER, "error-chooser-init"));
+            return;
+        };
+        if let Some(image) = view.export(&source.decoder) {
+            self.choosing = true;
+            desktop.save_as(view.parent_window(), source.path.clone(), image);
+        }
+    }
+
+    fn open_dialog(&mut self) {
+        if self.busy() {
+            return;
+        }
+        let Some(view) = &self.view else { return };
+        let Some(desktop) = &self.desktop else {
+            self.show_error(fl!(LOADER, "error-chooser-init"));
+            return;
+        };
+        self.choosing = true;
+        desktop.open(view.parent_window(), self.current.as_ref().map(|s| s.path.as_path()));
+    }
+}
+
+impl ApplicationHandler<Message> for App {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        if self.current.is_none() && self.view.is_none() {
+            let result =
+                View::window(events, self.backend.as_ref()).and_then(|window| pollster::block_on(View::empty(window)));
+            self.install_view(events, result);
+        }
+    }
+
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        // run_app consumes the event loop, so dropping App after it returns
+        // would leave native resources alive past the display connection.
+        self.desktop = None;
+        if let Some(view) = &mut self.view {
+            view.dismiss();
+        }
+        self.backend.shutdown();
+        self.initial_window = None;
+        self.finish_scan();
+        self.folder_scans.shutdown();
+        self.prefetch = Prefetch::default();
+        self.pending = None;
+        if let Some(current) = &mut self.current {
+            current.decoder.shutdown();
+        }
+        self.retired.shutdown();
+        eprintln!("shutdown: decoder stopped");
+        if let Some(view) = self.view.take() {
+            view.shutdown();
+        }
+        eprintln!("shutdown: view released");
+    }
+
+    fn user_event(&mut self, events: &ActiveEventLoop, message: Message) {
+        if events.exiting() {
+            return;
+        }
+
+        let (id, event) = match message {
+            Message::Desktop(DesktopEvent::Fonts(fonts)) => {
+                fonts.install();
+                if let Some(view) = &mut self.view {
+                    view.fonts_changed();
+                }
+                return;
+            }
+            Message::Desktop(DesktopEvent::Appearance(theme)) => {
+                self.theme = Some(theme);
+                if let Some(view) = &mut self.view {
+                    view.set_theme(theme);
+                }
+                return;
+            }
+            Message::Desktop(DesktopEvent::RevealFailed(reason)) => {
+                self.show_error(fl!(LOADER, "error-reveal", reason = reason));
+                return;
+            }
+            Message::Desktop(DesktopEvent::Saved(result)) => {
+                self.choosing = false;
+                match result {
+                    Ok(Some(path)) => {
+                        if let Some(view) = &mut self.view {
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            view.show_toast(fl!(LOADER, "save-success", name = name.to_string()));
+                        }
+
+                        if let Some(source) = &self.current {
+                            self.folder_scans.invalidate(source.id);
+                            self.scan_folder();
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(reason) => self.show_error(fl!(LOADER, "error-save", reason = reason)),
+                }
+                return;
+            }
+            Message::Desktop(DesktopEvent::Selected(result)) => {
+                self.choosing = false;
+                match result {
+                    Ok(Some(path)) => self.load(path, Load::File),
+                    Ok(None) => {}
+                    Err(e) => self.show_error(fl!(LOADER, "error-chooser", reason = e)),
+                }
+                return;
+            }
+            Message::Image(id, event) => (id, event),
+            Message::Dropped(result) => {
+                self.finish_scan();
+                match result {
+                    Ok((path, folder)) => self.load(path, folder.map_or(Load::File, Load::Folder)),
+                    Err(e) => self.open_error(e),
+                }
+                return;
+            }
+            Message::Prefetched(id, bytes) => {
+                self.prefetch.ready(id, bytes, &mut self.retired);
+                return;
+            }
+            Message::Scanned(id, result) => {
+                let result = self.folder_scans.finish(id, result);
+                if self.current.as_ref().is_none_or(|s| s.id != id) {
+                    return;
+                }
+
+                let Some(result) = result else {
+                    self.scan_folder();
+                    return;
+                };
+                let direction = self.queued_navigation.take();
+                match result {
+                    Ok(folder) => {
+                        self.folder = Some(folder);
+                        self.source_changed();
+                        if let Some(direction) = direction {
+                            self.navigate(direction);
+                        }
+                    }
+                    Err(e) if direction.is_some() => {
+                        self.open_error(fl!(LOADER, "error-folder", reason = e.to_string()))
+                    }
+                    Err(_) => {}
+                }
+                return;
+            }
+        };
+        let event = match event {
+            Decoded::SvgReady(size) => match self.svg_ready(events, id, size) {
+                Ok(()) => return,
+                Err(e) => Decoded::Failed(e.to_string()),
+            },
+            other => other,
+        };
+        // Commit a replacement only once decoding and GPU setup both succeed.
+        if let Some((pending, mut load)) = self.pending.take_if(|(source, _)| source.id == id) {
+            let Some(view) = self.view.as_mut() else {
+                return;
+            };
+            let result = match event {
+                Decoded::Loaded {
+                    first,
+                    svg_size,
+                    info,
+                    playback,
+                } => {
+                    let direction = match load {
+                        Load::File | Load::Folder(_) => None,
+                        Load::Navigate { direction, .. } => Some(direction),
+                    };
+                    view.replace(first, svg_size, info, playback, direction)
+                }
+                Decoded::Failed(message) => Err(message.into()),
+                Decoded::Next(_) | Decoded::PlaybackFailed(_) | Decoded::SvgReady(_) | Decoded::SvgFrame(_) => return,
+            };
+            match result {
+                Ok(()) => {
+                    match load {
+                        Load::File => self.folder = None,
+                        Load::Folder(folder) => self.folder = Some(folder),
+                        Load::Navigate { .. } => {}
+                    }
+                    self.replace_source(pending);
+                    self.source_changed();
+                }
+                Err(e) => {
+                    self.retired.retire(pending.decoder);
+                    if let Some(path) = load.retry(&pending.path, self.folder.as_ref()) {
+                        eprintln!("Skipping image: {}: {e}", pending.path.display());
+                        self.load(path, load);
+                    } else {
+                        self.open_error(e.to_string());
+                    }
+                }
+            }
+            return;
+        }
+        // A frame queued by the previous animation can arrive after replacement.
+        let Some(current) = self.current.as_ref().filter(|s| s.id == id) else {
+            return;
+        };
+
+        match event {
+            Decoded::SvgReady(_) => unreachable!(),
+            Decoded::SvgFrame(result) => {
+                if let Some(view) = &mut self.view
+                    && let Err(e) = view.svg_frame(result)
+                {
+                    self.open_error(e.to_string());
+                }
+            }
+            Decoded::Loaded {
+                first,
+                info,
+                playback,
+                svg_size,
+            } => {
+                let result = self
+                    .initial_window
+                    .take()
+                    .map_or_else(|| View::window(events, self.backend.as_ref()), Ok)
+                    .and_then(|window| pollster::block_on(View::new(window, svg_size, first, Some(info), playback)));
+                self.install_view(events, result);
+                if self.view.is_some() {
+                    self.source_changed();
+                }
+            }
+            Decoded::Next(frame) => {
+                if let Some(view) = &mut self.view {
+                    view.supply(frame);
+                }
+            }
+            Decoded::PlaybackFailed(message) => {
+                self.show_error(fl!(LOADER, "error-playback", reason = message));
+                if let Some(view) = &mut self.view {
+                    // End playback without replacing the last uploaded frame.
+                    view.supply(None);
+                }
+            }
+            Decoded::Failed(message) => {
+                if self.view.is_none()
+                    && let Some(folder) = &self.folder
+                    && folder.skip_errors()
+                {
+                    let path = &current.path;
+                    if let Some(next) = folder.step(path, Direction::Next, false) {
+                        eprintln!("Skipping image: {}: {message}", path.display());
+                        let next_id = self.next_id;
+                        self.next_id += 1;
+                        match Source::start(next, next_id, &self.proxy, None) {
+                            Ok(source) => {
+                                self.replace_source(source);
+                                return;
+                            }
+                            Err(e) => self.error = Some(e),
+                        }
+                    } else {
+                        self.error = Some(
+                            fl!(
+                                LOADER,
+                                "error-no-readable-images",
+                                path = path.display().to_string(),
+                                reason = message
+                            )
+                            .into(),
+                        );
+                    }
+                } else {
+                    self.error = Some(message.into());
+                }
+                events.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        if events.exiting() {
+            return;
+        }
+
+        if matches!(event, WindowEvent::CloseRequested) {
+            events.exit();
+            return;
+        }
+        let Some(view) = &mut self.view else { return };
+
+        if let WindowEvent::DroppedFile(path) = event {
+            self.dropped(path);
+            return;
+        }
+
+        if let Some(command) = view.input(event, self.backend.as_mut()) {
+            self.command(events, command);
+        }
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if events.exiting() {
+            return;
+        }
+
+        match self.backend.poll() {
+            Some(Event::Copied(Ok(()))) => {
+                if let Some(view) = &mut self.view {
+                    view.show_toast(fl!(LOADER, "copy-success"));
+                }
+            }
+            Some(Event::Copied(Err(e))) => self.show_error(fl!(LOADER, "error-copy", reason = e.to_string())),
+            Some(Event::Dropped(path)) => self.dropped(path),
+            Some(Event::Disconnected) => {
+                if let Some(view) = &mut self.view {
+                    view.dismiss();
+                }
+                self.backend.shutdown();
+            }
+            None => {}
+        }
+
+        if let Some(command) = self.view.as_mut().and_then(View::poll_popup) {
+            self.command(events, command);
+        }
+
+        if !self.busy() {
+            self.prefetch.start(|path| {
+                let id = self.next_id;
+                self.next_id += 1;
+                let tx = self.proxy.clone();
+                let ready = tx.clone();
+                let decoder = Decoder::prefetch(
+                    path.clone(),
+                    move |bytes| ready.send_event(Message::Prefetched(id, bytes)).is_ok(),
+                    move |event| tx.send_event(Message::Image(id, event)).is_ok(),
+                )?;
+                Ok(Source { id, path, decoder })
+            });
+        }
+        if let Some(view) = &mut self.view {
+            view.update_cursor(self.backend.drag_cursor());
+        }
+        let popup = self.view.as_ref().is_some_and(View::has_popup);
+        let retiring = self.retired.reap();
+        let mut flow = self.view.as_ref().map_or(ControlFlow::Wait, View::control_flow);
+        let interval = if popup {
+            Some(Duration::from_millis(16))
+        } else {
+            self.backend
+                .poll_interval()
+                .or_else(|| retiring.then_some(Duration::from_millis(50)))
+        };
+        if let Some(interval) = interval {
+            let poll = Instant::now() + interval;
+            if !matches!(flow, ControlFlow::WaitUntil(t) if t < poll) {
+                flow = ControlFlow::WaitUntil(poll);
+            }
+        }
+        events.set_control_flow(flow);
+    }
+}
+
+pub(crate) fn run(cli: Cli) -> Result<()> {
+    let initial = cli.path.map(Folder::resolve).transpose()?;
+    let (events, backend) = platform::connect::<Message>(cli.platform)?;
+    let proxy = events.create_proxy();
+    let (current, folder) = match initial {
+        Some((path, folder)) => (Some(Source::start(path, 0, &proxy, None)?), folder),
+        None => (None, None),
+    };
+    let tx = proxy.clone();
+    let desktop = Desktop::new(move |event| tx.send_event(Message::Desktop(event)).is_ok())
+        .map_err(|e| eprintln!("Desktop: {e}"))
+        .ok();
+    let mut app = App {
+        theme: None,
+        desktop,
+        initial_window: None,
+        proxy,
+        current,
+        next_id: 1,
+        prefetch: Prefetch::default(),
+        folder_scans: FolderScans::default(),
+        queued_navigation: None,
+        retired: RetiredDecoders::default(),
+        pending: None,
+        folder,
+        scan: None,
+        choosing: false,
+        view: None,
+        backend,
+        error: None,
+    };
+    events.run_app(&mut app)?;
+    eprintln!("shutdown: event loop finished");
+    app.error.map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+mod tests {
+    use r9view::render::Gpu;
+    use r9view::render::Renderer;
+    use r9view::view::ViewMode;
+
+    use super::*;
+
+    #[test]
+    fn dropped_folder_uses_its_own_list_until_success() -> Result<()> {
+        let current = Folder::scan(std::path::Path::new("tests/fixtures/bounce.gif"))?;
+        let dir = std::env::temp_dir().join(format!("r9view-drop-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        assert!(Folder::resolve(dir.clone()).is_err());
+        std::fs::write(dir.join("2.jpg"), b"bad image")?;
+        std::fs::copy("tests/fixtures/checker.png", dir.join("10.PNG"))?;
+        let (first, folder) = Folder::resolve(dir.clone())?;
+        let mut load = Load::Folder(folder.unwrap());
+        assert_eq!(first, dir.join("2.jpg"));
+        let next = load.retry(&first, Some(&current)).unwrap();
+        assert_eq!(next, dir.join("10.PNG"));
+        assert_eq!(load.retry(&next, Some(&current)), None);
+        assert_eq!(
+            current.adjacent(std::path::Path::new("tests/fixtures/bounce.gif"), Direction::Next),
+            Some("tests/fixtures/checker.png".into())
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_wraps_after_errors_from_an_unlisted_image() -> Result<()> {
+        use r9view::config::Navigation;
+
+        let dir = tempfile::tempdir()?;
+        let [first, origin, last] = ["1.png", "2.dat", "3.png"].map(|name| dir.path().join(name));
+        std::fs::copy("tests/fixtures/checker.png", &origin)?;
+        r9view::load_media(&origin)?;
+        for (direction, broken, readable) in [(Direction::Next, &last, &first), (Direction::Previous, &first, &last)] {
+            std::fs::write(broken, b"broken")?;
+            std::fs::copy(&origin, readable)?;
+            let order = Navigation {
+                wrap: true,
+                skip_errors: true,
+                ..Default::default()
+            };
+            let folder = Folder::read_with(dir.path(), &order)?;
+            assert!(!folder.contains(&origin));
+            let (path, mut load) = Load::navigate(&folder, &origin, direction).unwrap();
+            assert_eq!(&path, broken);
+            assert!(r9view::load_media(&path).is_err());
+            let next = load.retry(&path, Some(&folder)).unwrap();
+            assert_eq!(&next, readable);
+            r9view::load_media(&next)?;
+            assert_eq!(load.retry(&next, Some(&folder)), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_stops_at_the_retry_limit_or_folder_boundary() -> Result<()> {
+        use r9view::config::Navigation;
+
+        let dir = tempfile::tempdir()?;
+        for name in ["1.png", "3.png", "4.png"] {
+            std::fs::write(dir.path().join(name), b"broken")?;
+        }
+
+        for (origin, wrap, skip_errors, expected) in [
+            ("2.dat", true, true, &["3.png", "4.png", "1.png"][..]),
+            ("1.png", true, true, &["3.png", "4.png"]),
+            ("2.dat", false, true, &["3.png", "4.png"]),
+            ("2.dat", true, false, &["3.png"]),
+        ] {
+            let order = Navigation {
+                wrap,
+                skip_errors,
+                ..Default::default()
+            };
+            let folder = Folder::read_with(dir.path(), &order)?;
+            let (first, mut load) = Load::navigate(&folder, &dir.path().join(origin), Direction::Next).unwrap();
+            let mut candidate = Some(first);
+            for name in expected {
+                let path = candidate.unwrap();
+                assert_eq!(path, dir.path().join(name));
+                candidate = load.retry(&path, Some(&folder));
+            }
+            assert_eq!(candidate, None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_file_does_not_skip_failed_files() -> Result<()> {
+        let path = std::path::Path::new("tests/fixtures/bounce.gif");
+        let folder = Folder::scan(path)?;
+        assert_eq!(Load::File.retry(path, Some(&folder)), None);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a wgpu adapter"]
+    fn shutdown_during_render() -> Result<()> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        // Reproduce the reported render size without requiring a desktop.
+        for _ in 0..3 {
+            let (tx, rx) = mpsc::channel();
+            let mut decoder = Decoder::spawn("tests/fixtures/bounce.gif".into(), move |e| tx.send(e).is_ok())?;
+            let Decoded::Loaded { first, .. } = rx.recv_timeout(Duration::from_secs(5))? else {
+                return Err("GIF load failed".into());
+            };
+            let (gpu, _) = pollster::block_on(Gpu::open(&wgpu::Instance::default(), None))?;
+            let format = wgpu::TextureFormat::Bgra8UnormSrgb;
+            let mut renderer = Renderer::new_image(&gpu, &first, format, true)?;
+            let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("shutdown test"),
+                size: wgpu::Extent3d {
+                    width: 3840,
+                    height: 2060,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            renderer.draw(&gpu, &target, ViewMode::Fit);
+            decoder.request_next()?;
+            decoder.shutdown();
+            gpu.device.poll(wgpu::Maintain::Wait);
+            drop(renderer);
+            drop(target);
+            drop(gpu);
+        }
+        Ok(())
+    }
+}

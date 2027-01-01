@@ -1,0 +1,45 @@
+[general]
+language = "auto"  # auto / ja / en
+theme = "auto"  # auto / light / dark
+# font_family = "Noto Sans CJK JP"
+# font_size = 11.0  # pt
+
+[window]
+remember_size = true
+remember_monitor = true
+remember_maximized = true
+
+[view]
+mode = "fit"  # fit / shrink_only / actual
+# nearest / bilinear / area / catmull_rom / mitchell / lanczos3
+upscale_filter = "lanczos3"
+downscale_filter = "lanczos3"
+background_color = "#000000"
+show_status_bar = true
+show_scrollbars = true
+autoplay = true
+transform_ms = 250  # 0 disables rotation and flip animations
+
+[checkerboard]
+enabled = true
+color1 = "#C0C0C0"
+color2 = "#808080"
+size = 16
+
+[navigation]
+sort = "natural"  # natural / modified / size
+descending = false
+wrap = false
+transition = "slide_fade"  # none / fade / slide_fade
+transition_ms = 250
+skip_errors = true
+
+[prefetch]
+previous = 1
+next = 2
+
+[memory]
+image_cache_mib = 512
+animation_cache_mib = 512
+max_frame_mib = 512
+jxl_decoder_mib = 1024
