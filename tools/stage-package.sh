@@ -3,9 +3,17 @@ avif=${AVIF_PREFIX:-$target/avif}
 heif=${HEIF_PREFIX:-$target/heif}
 export PKG_CONFIG_PATH="$avif/lib/pkgconfig:$heif/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export LIBJPEG_STATIC=1 LIBAVIF_STATIC=1 LIBHEIF_STATIC=1
-cargo build --release --locked --bin r9view
+# Jammy's FreeType 2.11.1 provides the ABI used by crossfont. Override the
+# freetype-sys build script only for packages to avoid its bundled fallback.
+pkg-config --print-errors --atleast-version=24.1.18 freetype2
+cargo build --release --locked --bin r9view \
+    --config 'target.x86_64-unknown-linux-gnu.freetype.rustc-link-lib=["dylib=freetype"]'
 bin=$target/release/r9view
 readelf -d "$bin" > "$work/dynamic"
+if ! grep -Eq 'NEEDED.*\[libfreetype\.so\.6\]' "$work/dynamic"; then
+    echo 'Expected a direct dependency on system FreeType' >&2
+    exit 1
+fi
 if grep -E 'NEEDED.*lib(jpeg|avif|dav1d|heif|de265)\.so' "$work/dynamic"; then
     echo 'Unexpected shared codec dependency' >&2
     exit 1

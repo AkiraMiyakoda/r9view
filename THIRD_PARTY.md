@@ -21,9 +21,9 @@ its copy. Paths below are relative to those directories.
 - `libavif/LICENSE` and `dav1d/COPYING` cover the AVIF and AV1 decoders.
 - `libjpeg-turbo/copyright` contains the Ubuntu package notices.
   This software is based in part on the work of the Independent JPEG Group.
-- This software is based in part on the work of the FreeType Team.
-  The Ubuntu 22.04 build uses the FreeType source in freetype-sys under
-  the FreeType Project License. See `rust/freetype-sys-*/FTL.TXT`.
+- Both packages dynamically link the host's FreeType and Fontconfig.
+  The bundled FreeType sources in freetype-sys are not compiled for these
+  packages. Their license is included in `rust/freetype-sys-*/FTL.TXT`.
 - `rust/packages.txt` lists Cargo packages resolved for Linux, including
   build dependencies. It is an inventory, not a list of linked symbols.
   License texts are in the corresponding versioned subdirectories.
