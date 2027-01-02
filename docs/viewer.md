@@ -58,6 +58,16 @@ Descending order reverses the whole comparison. Natural sorting puts `photo2.jpg
 - **Unreadable candidates.** With `skip_errors = true`, opening a directory tries later candidates without wrapping. Navigation continues in the requested direction, respecting wrapping and visiting at most the other candidates once. A direct file open never substitutes a neighbor. Disabling skipping stops on the first failure.
 - **Refresh.** Navigation follows a snapshot. There is no continuous directory watcher. A successful export triggers a rescan of the current source directory. If a scan was already pending, the application discards its stale result and requests a fresh scan.
 
+### Background scans
+
+The viewer creates its first directory worker on the first background request. The fixed pool keeps at most two threads. An idle worker sleeps on its own standard-library channel and handles the next scan. A second thread starts only when cancellation is still draining and no idle slot is available. Both workers remain available for reuse until shutdown, independent of Desktop initialization and Tokio.
+
+Committing a replacement cancels the old read and clears the waiting request, including when the replacement supplies a directory snapshot. A failed candidate keeps the original source and its scan. While both workers are occupied, the event loop keeps only the latest waiting request. Each assignment has a fresh stop flag. A Rust unwind during a read becomes a scan error for the current source. Cancelled results stay silent. The event loop frees the slot and reconsiders the waiting request before applying any result. A same-source refresh waits for the earlier completion, so each source has at most one assigned read at a time.
+
+Cancellation is cooperative. The scan checks between directory entries, around metadata reads, before and after sorting, while indexing and before delivery. An operating system call blocked on storage and a sort already in progress run until control returns. Repeated saves invalidate a running result once, even after publication. A queued read picks up changes when it starts. Only the current source can refresh the neighbor plan or consume the queued navigation direction.
+
+One independent drop resolver can run alongside both directory workers. At exit the viewer discards the waiting request, cancels assigned jobs and closes both mailboxes. Idle workers wake on disconnection. Busy workers exit after returning from their reads. All directory handles, including idle threads, share the same 500 ms deadline with display and prefetch. Reads still blocked at the deadline are detached. Saving has its own shutdown policy.
+
 ## Pointer and keyboard behavior
 
 The [keymap](configuration.md#shortcut-reference) defines viewer shortcuts. Pointer gestures and menu traversal have their own rules.

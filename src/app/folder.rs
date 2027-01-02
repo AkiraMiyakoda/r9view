@@ -12,6 +12,10 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc;
 
 use i18n_embed_fl::fl;
 use r9view::config::Navigation;
@@ -19,49 +23,214 @@ use r9view::config::Sort;
 use r9view::i18n::LOADER;
 use r9view::view::Direction;
 
+const LIMIT: usize = 2;
+
+type Outcome = io::Result<Folder>;
+type Report = Box<dyn FnOnce(u64, Option<Outcome>) + Send>;
+type Task = Box<dyn FnOnce(&AtomicBool) -> Outcome + Send>;
+type Handle = std::thread::JoinHandle<()>;
+
+struct Request {
+    id: u64,
+    read: Task,
+    report: Report,
+}
+
 struct Scan {
-    worker: std::thread::JoinHandle<()>,
-    stale: bool,
+    id: u64,
+    stop: Arc<AtomicBool>,
+}
+
+impl Scan {
+    fn cancel(&self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
+struct Job {
+    request: Request,
+    stop: Arc<AtomicBool>,
+}
+
+impl Job {
+    fn run(self) {
+        let Request { id, read, report } = self.request;
+        if self.stop.load(Relaxed) {
+            report(id, None);
+            return;
+        }
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&self.stop)))
+            .unwrap_or_else(|_| Err(io::Error::other("folder scan panicked")));
+        report(id, (!self.stop.load(Relaxed)).then_some(result));
+    }
+}
+
+struct Worker {
+    sender: Option<mpsc::SyncSender<Job>>,
+    handle: Handle,
+    running: Option<Scan>,
+}
+
+impl Worker {
+    fn spawn() -> io::Result<Self> {
+        let (sender, jobs) = mpsc::sync_channel::<Job>(1);
+        let handle = std::thread::Builder::new().name("folder-scan".into()).spawn(move || {
+            while let Ok(job) = jobs.recv() {
+                // A broken event sink cannot be called a second time.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())).is_err() {
+                    eprintln!("folder scan notification panicked");
+                }
+            }
+        })?;
+        Ok(Self {
+            sender: Some(sender),
+            handle,
+            running: None,
+        })
+    }
+
+    fn assign(&mut self, request: Request) -> io::Result<()> {
+        let id = request.id;
+        let stop = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            request,
+            stop: stop.clone(),
+        };
+        if self.sender.as_ref().is_none_or(|sender| sender.try_send(job).is_err()) {
+            // Quarantine the mailbox but count its thread through exit.
+            self.sender = None;
+            return Err(io::Error::other("folder worker unavailable"));
+        }
+
+        self.running = Some(Scan { id, stop });
+        Ok(())
+    }
 }
 
 #[derive(Default)]
-pub(super) struct FolderScans(HashMap<u64, Scan>);
+pub(super) struct FolderScans {
+    workers: Vec<Worker>,
+    waiting: Option<Request>,
+    #[cfg(test)]
+    fail_next: bool,
+}
 
 impl FolderScans {
+    fn running(&self) -> impl Iterator<Item = &Scan> {
+        self.workers.iter().filter_map(|worker| worker.running.as_ref())
+    }
+
     pub fn pending(&self, id: u64) -> bool {
-        self.0.contains_key(&id)
+        self.waiting.as_ref().is_some_and(|req| req.id == id)
+            || self.running().any(|scan| scan.id == id && !scan.stop.load(Relaxed))
+    }
+
+    // A cancelled job still owns its slot until the event loop consumes its completion.
+    pub fn cancel(&mut self) {
+        self.waiting = None;
+        for scan in self.running() {
+            scan.cancel();
+        }
     }
 
     pub fn start(
-        &mut self, id: u64, path: &Path, report: impl FnOnce(io::Result<Folder>) + Send + 'static,
+        &mut self, id: u64, path: &Path, report: impl FnOnce(u64, Option<Outcome>) + Send + 'static,
     ) -> io::Result<()> {
-        if self.pending(id) {
+        let path = path.to_owned();
+        self.request(Request {
+            id,
+            read: Box::new(move |stop| Folder::scan_until(&path, stop)),
+            report: Box::new(report),
+        })
+    }
+
+    fn request(&mut self, request: Request) -> io::Result<()> {
+        if self.pending(request.id) {
             return Ok(());
         }
-        let path = path.to_owned();
-        let worker = std::thread::Builder::new()
-            .name("folder-scan".into())
-            .spawn(move || report(Folder::scan(&path)))?;
-        self.0.insert(id, Scan { worker, stale: false });
+
+        self.cancel();
+        if self.running().count() >= LIMIT || self.running().any(|scan| scan.id == request.id) {
+            self.waiting = Some(request);
+            return Ok(());
+        }
+
+        self.launch(request)
+    }
+
+    fn launch(&mut self, request: Request) -> io::Result<()> {
+        // The mailbox bridges the interval between reporting and recv.
+        // Only the event loop can mark a worker idle or assign its next job.
+        self.workers
+            .retain(|worker| worker.sender.is_some() || !worker.handle.is_finished());
+        if let Some(worker) = self
+            .workers
+            .iter_mut()
+            .find(|w| w.running.is_none() && w.sender.is_some())
+        {
+            return worker.assign(request);
+        }
+
+        if self.workers.len() >= LIMIT {
+            return Err(io::Error::other("folder workers unavailable"));
+        }
+
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next) {
+            return Err(io::Error::other("injected spawn failure"));
+        }
+
+        let mut worker = Worker::spawn()?;
+        worker.assign(request)?;
+        self.workers.push(worker);
         Ok(())
     }
 
-    // A save can complete even after the worker has posted its result. Coalesce
-    // all saves before that result is consumed into one follow-up scan.
     pub fn invalidate(&mut self, id: u64) {
-        if let Some(scan) = self.0.get_mut(&id) {
-            scan.stale = true;
+        // The following start queues one replacement behind this generation.
+        // A waiting read has not touched the directory yet.
+        if let Some(scan) = self.running().find(|scan| scan.id == id) {
+            scan.cancel();
         }
     }
 
-    pub fn finish(&mut self, id: u64, result: io::Result<Folder>) -> Option<io::Result<Folder>> {
-        let scan = self.0.remove(&id)?;
-        let _ = scan.worker.join();
-        (!scan.stale).then_some(result)
+    pub fn finish(&mut self, id: u64, result: Option<Outcome>) -> Option<(u64, Outcome)> {
+        // There is exactly one report per assignment. A save queues its
+        // successor behind this ID until we have consumed the old report.
+        let old = self
+            .workers
+            .iter_mut()
+            .find_map(|worker| worker.running.take_if(|job| job.id == id))?;
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|req| !self.running().any(|s| s.id == req.id))
+        {
+            let next = self.waiting.take().unwrap();
+            let target = next.id;
+            if let Err(error) = self.launch(next) {
+                return Some((target, Err(error)));
+            }
+        }
+
+        result.filter(|_| !old.stop.load(Relaxed)).map(|result| (id, result))
     }
 
-    pub fn into_workers(self) -> impl Iterator<Item = std::thread::JoinHandle<()>> {
-        self.0.into_values().map(|scan| scan.worker)
+    pub fn into_workers(mut self) -> impl Iterator<Item = Handle> {
+        self.cancel();
+        // Disconnect every mailbox before the exit deadline starts.
+        std::mem::take(&mut self.workers)
+            .into_iter()
+            .map(|worker| worker.handle)
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+}
+
+impl Drop for FolderScans {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -72,12 +241,17 @@ pub struct Folder {
 }
 
 impl Folder {
+    #[cfg(test)]
     pub fn scan(current: &Path) -> io::Result<Self> {
+        Self::scan_until(current, &AtomicBool::new(false))
+    }
+
+    fn scan_until(current: &Path, stop: &AtomicBool) -> io::Result<Self> {
         let dir = current
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        Self::read(dir)
+        Self::collect(dir, &r9view::config::get().navigation, || stop.load(Relaxed))
     }
 
     pub fn resolve(path: PathBuf) -> r9view::Result<(PathBuf, Option<Self>)> {
@@ -104,8 +278,27 @@ impl Folder {
     }
 
     pub(super) fn read_with(dir: &Path, order: &Navigation) -> io::Result<Self> {
+        Self::collect(dir, order, || false)
+    }
+
+    fn collect(dir: &Path, order: &Navigation, cancelled: impl Fn() -> bool) -> io::Result<Self> {
+        let check = || {
+            if cancelled() {
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let listing = fs::read_dir(dir);
+        check()?;
+        let mut listing = listing?;
         let mut entries = Vec::new();
-        for entry in fs::read_dir(dir)? {
+        loop {
+            check()?;
+            let next = listing.next();
+            check()?;
+            let Some(entry) = next else { break };
             let entry = entry?;
             let path = entry.path();
             if !path.extension().is_some_and(|ext| {
@@ -113,11 +306,16 @@ impl Folder {
             }) {
                 continue;
             }
-            let Ok(meta) = path.metadata() else { continue };
+            check()?;
+            let metadata = path.metadata();
+            check()?;
+            let Ok(meta) = metadata else { continue };
             if meta.is_file() {
                 entries.push((entry.file_name(), meta.len(), meta.modified().ok()));
             }
         }
+        drop(listing);
+        check()?;
         entries.sort_unstable_by(|a, b| {
             let primary = match order.sort {
                 Sort::Natural => Ordering::Equal,
@@ -127,17 +325,32 @@ impl Folder {
             let cmp = primary.then_with(|| compare(&a.0, &b.0));
             if order.descending { cmp.reverse() } else { cmp }
         });
-        let names = entries.into_iter().map(|(name, _, _)| name).collect();
-        Ok(Self::new(names, order.clone()))
+        check()?;
+        Self::index(entries.into_iter().map(|(name, _, _)| name), order.clone(), check)
     }
 
-    fn new(names: Vec<OsString>, order: Navigation) -> Self {
-        let positions = names.iter().enumerate().map(|(i, name)| (name.clone(), i)).collect();
-        Self {
+    fn index(
+        iter: impl ExactSizeIterator<Item = OsString>, order: Navigation, check: impl Fn() -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let mut names = Vec::with_capacity(iter.len());
+        let mut positions = HashMap::with_capacity(iter.len());
+        for name in iter {
+            check()?;
+            positions.insert(name.clone(), names.len());
+            names.push(name);
+        }
+
+        check()?;
+        Ok(Self {
             names,
             positions,
             order,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    fn new(names: Vec<OsString>, order: Navigation) -> Self {
+        Self::index(names.into_iter(), order, || Ok(())).unwrap()
     }
 
     pub fn len(&self) -> usize {
@@ -236,9 +449,14 @@ fn digits<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
 }
 
 #[cfg(test)]
+mod concurrent;
+
+#[cfg(test)]
 mod tests {
     use super::Direction::*;
     use super::*;
+
+    pub(super) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     #[test]
     fn saves_before_scan_delivery_require_one_fresh_snapshot() -> io::Result<()> {
@@ -249,12 +467,15 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let start = |scans: &mut FolderScans| {
             let tx = tx.clone();
-            scans.start(1, &current, move |result| tx.send(result).unwrap())
+            scans.start(1, &current, move |id, result| {
+                assert_eq!(id, 1);
+                tx.send(result).unwrap();
+            })
         };
 
         start(&mut scans)?;
         // Hold the first result until after the saves, without timing the worker.
-        let old = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()?;
+        let old = rx.recv_timeout(TIMEOUT).unwrap().unwrap()?;
         assert_eq!(old.len(), 1);
         for name in ["b.png", "c.png"] {
             fs::File::create(dir.path().join(name))?;
@@ -262,12 +483,12 @@ mod tests {
             start(&mut scans)?;
         }
 
-        assert!(scans.finish(1, Ok(old)).is_none());
+        assert!(scans.finish(1, Some(Ok(old))).is_none());
         start(&mut scans)?;
         // Navigation during the refresh must reuse it without invalidating it.
         start(&mut scans)?;
-        let fresh = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-        let folder = scans.finish(1, fresh).unwrap()?;
+        let fresh = rx.recv_timeout(TIMEOUT).unwrap();
+        let folder = scans.finish(1, fresh).unwrap().1?;
         assert_eq!(folder.position(&current), Some((1, 3)));
         assert_eq!(folder.adjacent(&current, Next), Some(dir.path().join("b.png")));
         assert!(!scans.pending(1));

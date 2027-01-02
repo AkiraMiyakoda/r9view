@@ -42,6 +42,17 @@ use crate::window::Command;
 use crate::window::View;
 use crate::window::{self};
 
+type MoveRequest = (Direction, bool);
+
+// Only consume a queued move for the source that owns the delivered
+// result. A delayed assignment failure belongs to the waiting ID.
+fn accept_scan(
+    current: Option<u64>, queued: &mut Option<MoveRequest>, delivery: Option<(u64, std::io::Result<Folder>)>,
+) -> Option<(std::io::Result<Folder>, Option<MoveRequest>)> {
+    let (id, result) = delivery?;
+    (current == Some(id)).then(|| (result, queued.take()))
+}
+
 enum Load {
     StartupPipe,
     File,
@@ -102,7 +113,7 @@ enum Message {
     Desktop(DesktopEvent),
     Image(u64, Decoded),
     Dropped(std::result::Result<(PathBuf, Option<Folder>), String>),
-    Scanned(u64, std::io::Result<Folder>),
+    Scanned(u64, Option<std::io::Result<Folder>>),
     Prefetched(u64),
     DecoderIdle,
 }
@@ -113,12 +124,43 @@ struct Source {
     decoder: Decoder,
 }
 
+enum Replacement {
+    Committed(Option<Source>),
+    Rejected(Source, Box<dyn std::error::Error>),
+}
+
 impl Source {
+    fn begin(
+        pool: &mut Prefetch, path: PathBuf, id: u64, emit: impl Fn(Decoded) -> bool + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let decoder = pool.display(&path, emit)?;
+        Ok(Self { id, path, decoder })
+    }
+
+    // Discard the old navigation plan only after decoding and view setup
+    // have both succeeded. Return the displaced or rejected source for retirement.
+    fn commit(
+        self, current: &mut Option<Source>, scans: &mut FolderScans, queued: &mut Option<MoveRequest>,
+        ready: Result<()>,
+    ) -> Replacement {
+        match ready {
+            Ok(()) => Replacement::Committed(self.install(current, scans, queued)),
+            Err(error) => Replacement::Rejected(self, error),
+        }
+    }
+
+    fn install(
+        self, current: &mut Option<Source>, scans: &mut FolderScans, queued: &mut Option<MoveRequest>,
+    ) -> Option<Source> {
+        scans.cancel();
+        *queued = None;
+        current.replace(self)
+    }
+
     fn start(pool: &mut Prefetch, path: PathBuf, id: u64, proxy: &EventLoopProxy<Message>) -> Result<Self> {
         let tx = proxy.clone();
         let emit = move |event| tx.send_event(Message::Image(id, event)).is_ok();
-        let decoder = pool.display(&path, emit)?;
-        Ok(Self { id, path, decoder })
+        Ok(Self::begin(pool, path, id, emit)?)
     }
 }
 
@@ -159,7 +201,7 @@ struct App {
     next_id: u64,
     prefetch: Prefetch,
     folder_scans: FolderScans,
-    queued_navigation: Option<(Direction, bool)>,
+    queued_navigation: Option<MoveRequest>,
     navigation_target: Option<(PathBuf, Load)>,
     retired: RetiredDecoders,
     pending: Option<(Source, Load)>,
@@ -187,12 +229,6 @@ impl App {
                 self.error = Some(e);
                 events.exit();
             }
-        }
-    }
-
-    fn replace_source(&mut self, source: Source) {
-        if let Some(previous) = self.current.replace(source) {
-            self.prefetch.remember(previous, &mut self.retired);
         }
     }
 
@@ -251,7 +287,7 @@ impl App {
         let Some(source) = &self.current else { return };
         let id = source.id;
         let tx = self.proxy.clone();
-        if let Err(e) = self.folder_scans.start(id, &source.path, move |result| {
+        if let Err(e) = self.folder_scans.start(id, &source.path, move |id, result| {
             let _ = tx.send_event(Message::Scanned(id, result));
         }) && self.queued_navigation.take().is_some()
         {
@@ -271,11 +307,10 @@ impl App {
         let id = self.next_id;
         self.next_id += 1;
         let tx = self.proxy.clone();
-        match self
-            .prefetch
-            .display(&path, move |event| tx.send_event(Message::Image(id, event)).is_ok())
-        {
-            Ok(decoder) => self.pending = Some((Source { id, path, decoder }, load)),
+        match Source::begin(&mut self.prefetch, path.clone(), id, move |event| {
+            tx.send_event(Message::Image(id, event)).is_ok()
+        }) {
+            Ok(source) => self.pending = Some((source, load)),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.navigation_target = Some((path, load)),
             Err(e) => self.open_error(e.to_string()),
         }
@@ -595,16 +630,15 @@ impl ApplicationHandler<Message> for App {
                 return;
             }
             Message::Scanned(id, result) => {
-                let result = self.folder_scans.finish(id, result);
-                if self.current.as_ref().is_none_or(|s| s.id != id) {
-                    return;
-                }
-
-                let Some(result) = result else {
-                    self.scan_folder();
+                // Refill capacity even when the event belongs to an old source.
+                let delivery = self.folder_scans.finish(id, result);
+                let Some((result, queued)) = accept_scan(
+                    self.current.as_ref().map(|s| s.id),
+                    &mut self.queued_navigation,
+                    delivery,
+                ) else {
                     return;
                 };
-                let queued = self.queued_navigation.take();
                 match result {
                     Ok(folder) => {
                         self.folder = Some(folder);
@@ -647,17 +681,26 @@ impl ApplicationHandler<Message> for App {
                 Decoded::Failed(message) => Err(message.into()),
                 Decoded::Next(_) | Decoded::PlaybackFailed(_) | Decoded::SvgReady(_) | Decoded::SvgFrame(_) => return,
             };
+            let result = pending.commit(
+                &mut self.current,
+                &mut self.folder_scans,
+                &mut self.queued_navigation,
+                result,
+            );
             match result {
-                Ok(()) => {
+                Replacement::Committed(retired) => {
                     match load {
                         Load::StartupPipe | Load::File => self.folder = None,
                         Load::Folder(folder) => self.folder = Some(folder),
                         Load::Navigate { .. } => {}
                     }
-                    self.replace_source(pending);
+                    if let Some(previous) = retired {
+                        self.prefetch.remember(previous, &mut self.retired);
+                    }
+
                     self.source_changed();
                 }
-                Err(e) => {
+                Replacement::Rejected(pending, e) => {
                     self.retired.retire(pending.decoder);
                     if matches!(load, Load::StartupPipe) {
                         self.error = Some(e);
@@ -733,7 +776,15 @@ impl ApplicationHandler<Message> for App {
                         self.next_id += 1;
                         match Source::start(&mut self.prefetch, next, next_id, &self.proxy) {
                             Ok(source) => {
-                                self.replace_source(source);
+                                let previous = source.install(
+                                    &mut self.current,
+                                    &mut self.folder_scans,
+                                    &mut self.queued_navigation,
+                                );
+                                if let Some(previous) = previous {
+                                    self.prefetch.remember(previous, &mut self.retired);
+                                }
+
                                 return;
                             }
                             Err(e) => self.error = Some(e),
