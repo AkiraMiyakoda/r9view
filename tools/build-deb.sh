@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build a local Debian package from the same codecs as the AppImage.
+# Build a Debian package from the same codecs as the AppImage.
 set -eu
 cd "$(dirname "$0")/.."
 [ "$(dpkg --print-architecture)" = amd64 ] || { echo 'Requires an amd64 builder' >&2; exit 1; }
@@ -9,7 +9,8 @@ trap 'rm -rf "$work"' EXIT
 app=$work/package
 . ./tools/stage-package.sh
 
-version=$(cargo pkgid --locked | sed 's/.*[@#]//')-1~local2
+version=$(cargo pkgid --locked | sed 's/.*[@#]//')-${DEB_REVISION:-1~local2}
+dpkg --validate-version "$version"
 doc=$app/usr/share/doc/r9view
 mv "$app/usr/share/licenses" "$doc/licenses"
 install -m644 LICENSE.md "$doc/copyright"
@@ -26,7 +27,7 @@ Version: $version
 Architecture: amd64
 Section: graphics
 Priority: optional
-Maintainer: r9view local build <noreply@localhost>
+Maintainer: r9view <AkiraMiyakoda@users.noreply.github.com>
 Homepage: https://github.com/AkiraMiyakoda/r9view
 Installed-Size: $size
 Depends: $deps, fontconfig, libwayland-client0, libxkbcommon0, libx11-6, libxcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon-x11-0, libvulkan1
