@@ -58,6 +58,16 @@ pub(super) struct Prefetch {
 }
 
 impl Prefetch {
+    pub fn retire_all(self, retired: &mut RetiredDecoders) {
+        for source in self
+            .active
+            .into_iter()
+            .chain(self.cached.into_iter().map(|(source, _)| source))
+        {
+            retired.retire(source.decoder);
+        }
+    }
+
     pub fn plan(&mut self, folder: Option<&Folder>, current: &Path, retired: &mut RetiredDecoders) {
         self.history
             .retain(|(p, _, _)| p != current && p.parent() == current.parent());

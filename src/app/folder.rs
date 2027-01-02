@@ -60,10 +60,8 @@ impl FolderScans {
         (!scan.stale).then_some(result)
     }
 
-    pub fn shutdown(&mut self) {
-        for (_, scan) in self.0.drain() {
-            let _ = scan.worker.join();
-        }
+    pub fn into_workers(self) -> impl Iterator<Item = std::thread::JoinHandle<()>> {
+        self.0.into_values().map(|scan| scan.worker)
     }
 }
 

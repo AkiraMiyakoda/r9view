@@ -9,12 +9,17 @@ use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::ops::Range;
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
 use i18n_embed_fl::fl;
 use image::ImageFormat;
 use quick_xml::Reader;
 use quick_xml::events::Event;
+use rustix::event::PollFd;
+use rustix::event::PollFlags;
+use rustix::event::Timespec;
+use rustix::event::poll;
 
 use super::Encoded;
 use super::Format;
@@ -26,6 +31,7 @@ use crate::media::input::Input;
 
 struct Probe<'a> {
     file: File,
+    fifo: bool,
     cancel: &'a Cancel,
 }
 
@@ -33,7 +39,30 @@ impl Read for Probe<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         self.cancel.check()?;
         let n = buf.len().min(PREFIX_LIMIT);
-        self.file.read(&mut buf[..n])
+        if !self.fifo || n == 0 {
+            return self.file.read(&mut buf[..n]);
+        }
+
+        // Before the first writer connects a nonblocking FIFO read returns
+        // zero. Wait for data or hangup so that only a real close means EOF.
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 25_000_000,
+        };
+        loop {
+            self.cancel.check()?;
+            let mut fds = [PollFd::new(&self.file, PollFlags::IN)];
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => return Err(error.into()),
+                Ok(_) => {}
+            }
+
+            match self.file.read(&mut buf[..n]) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
     }
 }
 
@@ -51,11 +80,13 @@ const HEADER: usize = 16;
 /// Probe before choosing whether to retain the open file or take a byte snapshot.
 pub(crate) fn read_image(path: &Path, cancel: &Cancel) -> Result<Encoded> {
     cancel.check()?;
+    let file = crate::media::input::open_input(path)?;
+    let meta = file.metadata()?;
     let mut file = Probe {
-        file: File::open(path)?,
+        file,
+        fifo: meta.file_type().is_fifo(),
         cancel,
     };
-    let meta = file.file.metadata()?;
     let mut bytes = Vec::with_capacity(HEADER);
     let format = probe(&mut file, &mut bytes)?;
     let known_size = meta.is_file() && meta.len() != 0;

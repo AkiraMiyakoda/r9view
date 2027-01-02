@@ -98,7 +98,9 @@ Internally, zero plays means infinite and a positive count includes the current 
 
 ## Decode cancellation
 
-Each worker has a one-way stop flag. Retiring a worker sets the flag and closes its request channel. The event loop collects finished workers without blocking on running ones. Shutdown joins the remaining workers. Cancellation suppresses further image and error notifications. Source IDs protect against notifications already in transit.
+Each worker has a one-way stop flag. Retiring a worker sets the flag and closes its request channel. The event loop collects finished workers without blocking on running ones. At process exit the viewer gives all decoder and directory scan workers a shared 500 ms to finish, then detaches any still blocked. This deadline applies only to read workers. Library decoder shutdown continues to join its worker. Cancellation suppresses further image and error notifications. Source IDs protect against notifications already in transit.
+
+The viewer opens inputs with `O_NONBLOCK` so opening a named pipe does not wait for a writer. FIFO reads poll for data or hangup in 25 ms intervals, checking cancellation between waits. When launched with a FIFO, the viewer opens a window that can be closed while waiting for input. A late writer can still supply the image. Closing the writer ends the stream.
 
 File probes, SVG document reads and raster file cursors check the flag before reads of up to 64 KiB. JPEG also checks before allocating the frame and during libjpeg progress callbacks, including progressive input passes and output scanlines. A cancelled decode never supplies a partial frame. Cancellation is cooperative. An outstanding system call, a codec working on buffered data without callbacks, SVG parsing or rasterization can continue until control returns to a checkpoint.
 

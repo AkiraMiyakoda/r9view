@@ -517,7 +517,7 @@ impl View {
                     self.renderer.scroll.origin(content, display),
                     state.monitor.as_ref().and_then(|m| m.name())
                 );
-            } else {
+            } else if loading.is_none() {
                 self.renderer
                     .set_status_text(state.size, state.scale, status::open_hint());
             }
