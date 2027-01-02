@@ -61,6 +61,7 @@ pub(super) struct Handoff {
     cancel: Cancel,
     state: Mutex<State>,
     changed: Condvar,
+    reclaimed: AtomicBool,
 }
 
 impl Handoff {
@@ -72,6 +73,7 @@ impl Handoff {
                 request: Weak::new(),
             }),
             changed: Condvar::new(),
+            reclaimed: AtomicBool::default(),
         })
     }
 
@@ -231,11 +233,11 @@ impl DecoderPool {
     }
 
     fn slot(&mut self, display: bool) -> std::io::Result<Option<&mut Worker>> {
-        self.reap();
         if let Some(i) = self.workers.iter().position(Worker::idle) {
             return Ok(Some(&mut self.workers[i]));
         }
 
+        self.reap();
         let used = self.workers.len() + self.closing.len();
         if used >= self.normal {
             let cancelling = self.cancelling();
@@ -425,6 +427,35 @@ impl DecoderPool {
         self.workers
             .iter()
             .any(|worker| !worker.idle() && worker.cancel.stopped())
+    }
+
+    /// Mark the assignment, not the slot. A newer destination can use the
+    /// same pending release without evicting another neighbor on every wake.
+    pub fn reclaim<'a>(
+        &self, candidates: impl Iterator<Item = &'a mut Snapshot>, active: &mut Option<(u64, PrefetchJob)>,
+    ) {
+        if self.can_display()
+            || self
+                .workers
+                .iter()
+                .any(|w| !w.idle() && w.gate.as_ref().is_some_and(|g| g.reclaimed.load(Ordering::Relaxed)))
+        {
+            return;
+        }
+
+        for saved in candidates {
+            if let Some(lease) = saved.lease.take() {
+                lease.gate.reclaimed.store(true, Ordering::Relaxed);
+                drop(lease);
+                return;
+            }
+        }
+
+        if let Some((_, job)) =
+            active.take_if(|(_, j)| matches!(j.gate.state.lock().unwrap().phase, Phase::Reading | Phase::Retained))
+        {
+            job.gate.reclaimed.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn can_display(&self) -> bool {
@@ -655,6 +686,70 @@ mod tests {
         for handle in pool.into_workers() {
             handle.join().unwrap();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reclaim_parked_worker_despite_two_stalled_cancellations() -> crate::Result<()> {
+        for count in [2, 3] {
+            let (wake, idle) = mpsc::channel();
+            let mut pool = DecoderPool::new(count, move || {
+                let _ = wake.send(());
+            });
+            let gif = "tests/fixtures/decode/cycle.gif";
+            let (tx, rx) = mpsc::channel();
+            let current = pool.display(gif.into(), None, move |e| tx.send(e).is_ok())?;
+            assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Loaded { .. }));
+            let mut saved = Vec::new();
+            for _ in 1..count {
+                saved.push(completed(&mut pool, gif)?.snapshot().unwrap());
+            }
+
+            let mut holds = vec![];
+            for _ in 0..2 {
+                let (release, wait) = mpsc::channel();
+                let gate = Handoff::new(Cancel::default(), Phase::Displaying);
+                pool.slot(true)?.unwrap().start(
+                    gate.clone(),
+                    Box::new(move || {
+                        wait.recv_timeout(TIMEOUT).unwrap();
+                        None
+                    }),
+                    Arc::new(|| {}),
+                )?;
+                gate.cancel();
+                holds.push(release);
+            }
+
+            assert_eq!(pool.workers.len(), count + 2);
+            assert!(!pool.can_display());
+            let bytes = saved.last().unwrap().bytes();
+            for _ in 0..64 {
+                pool.reclaim(saved.iter_mut().rev(), &mut None);
+            }
+
+            assert_eq!(saved.last().unwrap().bytes(), bytes);
+            assert_eq!(saved.iter().filter(|s| s.live_bytes() > 0).count(), count - 2);
+            idle.recv_timeout(TIMEOUT)?;
+            let (tx, rx) = mpsc::channel();
+            let latest = pool.display("tests/fixtures/oriented.jpg".into(), None, move |e| tx.send(e).is_ok())?;
+            assert!(matches!(
+                rx.recv_timeout(TIMEOUT)?,
+                Decoded::Loaded { playback: None, .. }
+            ));
+            assert!(!current.cancel.stopped());
+            assert!(pool.workers.len() + pool.closing.len() <= count + 2);
+            drop(latest);
+            drop(current);
+            for release in holds {
+                release.send(())?;
+            }
+
+            for handle in pool.into_workers() {
+                handle.join().unwrap();
+            }
+        }
+
         Ok(())
     }
 

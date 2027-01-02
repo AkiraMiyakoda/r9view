@@ -217,16 +217,9 @@ impl Prefetch {
 
         let selected = self.cached.iter().position(|(p, _)| p == path);
         let live = selected.is_some_and(|i| self.cached[i].1.live_bytes() > 0);
-        if !live && self.pool.full() && !self.pool.has_idle() {
-            // Keep the target snapshot until a slot actually becomes available.
-            if !self.pool.cancelling() {
-                if let Some((_, cold)) = self.cached.iter_mut().rev().find(|(_, s)| s.live_bytes() > 0) {
-                    cold.release();
-                } else {
-                    self.active.take();
-                }
-            }
-
+        if !live && !self.pool.can_display() {
+            self.pool
+                .reclaim(self.cached.iter_mut().rev().map(|(_, s)| s), &mut self.active);
             if !self.pool.can_display() {
                 return Err(std::io::ErrorKind::WouldBlock.into());
             }

@@ -854,13 +854,14 @@ impl ApplicationHandler<Message> for App {
             }
         }
 
-        let retiring = self.retired.reap() | self.prefetch.reap();
+        let retiring = self.retired.reap();
         if self.retired.can_navigate()
             && let Some((path, load)) = self.navigation_target.take()
         {
             self.load(path, load);
         }
 
+        let retiring = self.prefetch.reap() | retiring;
         if !retiring && !self.busy() {
             let id = self.next_id;
             let tx = self.proxy.clone();
