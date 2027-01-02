@@ -83,8 +83,15 @@ impl Prefetch {
         }
     }
 
-    pub fn reap(&mut self) -> bool {
-        self.pool.reap()
+    pub fn retry_target(
+        &mut self, target: &mut Option<(PathBuf, super::Load)>, can_navigate: bool,
+    ) -> Option<(PathBuf, super::Load)> {
+        self.pool.reap_finished();
+        target.take_if(|_| can_navigate)
+    }
+
+    pub fn trim_idle(&mut self) -> bool {
+        self.pool.trim_idle()
     }
 
     pub fn into_workers(self) -> impl Iterator<Item = std::thread::JoinHandle<()>> {
@@ -259,6 +266,73 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    type IdleNotice = mpsc::Receiver<mpsc::Receiver<()>>;
+
+    // Hold a cancelled display inside its callback while the spare retires.
+    fn saturated() -> r9view::Result<(Prefetch, Decoder, mpsc::Sender<()>, IdleNotice)> {
+        let (wake, idle) = mpsc::channel();
+        let mut plan = Prefetch {
+            pool: DecoderPool::new(0, move || {
+                thread_local! {
+                    static UNTIL_EXIT:std::cell::RefCell<Option<mpsc::Sender<()>>>=const{std::cell::RefCell::new(None)};
+                }
+                let (guard, exit) = mpsc::channel();
+                UNTIL_EXIT.set(Some(guard));
+                let _ = wake.send(exit);
+            }),
+            ..Default::default()
+        };
+        let gif = Path::new("tests/fixtures/decode/cycle.gif");
+        let (tx, rx) = mpsc::channel();
+        let current = plan.display(gif, move |e| tx.send(e).is_ok())?;
+        assert!(matches!(rx.recv_timeout(LIMIT)?, Decoded::Loaded { .. }));
+        let (release, wait) = mpsc::channel();
+        let (started, entered) = mpsc::channel();
+        let stalled = plan.display(gif, move |_| {
+            started.send(()).unwrap();
+            wait.recv_timeout(LIMIT).unwrap();
+            false
+        })?;
+        entered.recv_timeout(LIMIT)?;
+        drop(stalled);
+        Ok((plan, current, release, idle))
+    }
+
+    #[test]
+    fn retry_after_spare_exit_without_input() -> r9view::Result<()> {
+        let (mut plan, current, release, idle) = saturated()?;
+        let path = Path::new("tests/fixtures/oriented.jpg");
+        let spare = plan.display(path, |_| true)?;
+        drop(spare);
+        let exit = idle.recv_timeout(LIMIT)?;
+        assert!(plan.trim_idle());
+        let mut target = Some((path.to_owned(), super::super::Load::File));
+        assert!(matches!(
+            exit.recv_timeout(LIMIT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        // This is the deadline pass. No display or user event is delivered.
+        let (next, _) = plan.retry_target(&mut target, true).unwrap();
+        assert!(plan.pool.can_display());
+        let (tx, rx) = mpsc::channel();
+        let display = plan.display(&next, move |e| tx.send(e).is_ok())?;
+        assert!(matches!(rx.recv_timeout(LIMIT)?, Decoded::Loaded { .. }));
+        assert!(!plan.trim_idle());
+        assert!(target.is_none());
+        release.send(())?;
+        drop(current);
+        drop(display);
+        let handles = plan.into_workers().collect::<Vec<_>>();
+        assert_eq!(handles.len(), 3);
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        Ok(())
+    }
 
     #[test]
     fn prefetch_counts_respect_wrap_and_skip_duplicates() -> r9view::Result<()> {

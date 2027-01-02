@@ -223,9 +223,15 @@ impl DecoderPool {
         }
     }
 
-    /// Close surplus mailboxes. Count exiting workers until they really exit.
-    pub fn reap(&mut self) -> bool {
+    /// Collect finished threads without discarding reusable display capacity.
+    pub fn reap_finished(&mut self) {
         self.closing.retain(|w| !w.is_finished());
+    }
+
+    /// Close surplus mailboxes only after display has had first choice.
+    /// Keep counting and scheduling another wake even for a thread that
+    /// exits during this pass. The next pass collects it before retrying.
+    pub fn trim_idle(&mut self) -> bool {
         while self.workers.len() > self.normal {
             let Some(i) = self.workers.iter().position(Worker::idle) else {
                 break;
@@ -236,12 +242,17 @@ impl DecoderPool {
         !self.closing.is_empty()
     }
 
+    pub fn reap(&mut self) -> bool {
+        self.reap_finished();
+        self.trim_idle()
+    }
+
     fn slot(&mut self, display: bool) -> std::io::Result<Option<&mut Worker>> {
         if let Some(i) = self.workers.iter().position(Worker::idle) {
             return Ok(Some(&mut self.workers[i]));
         }
 
-        self.closing.retain(|handle| !handle.is_finished());
+        self.reap_finished();
         let used = self.workers.len() + self.closing.len();
         if used >= self.normal {
             let cancelling = self.cancelling();
@@ -888,6 +899,68 @@ mod tests {
             for handle in pool.into_workers() {
                 handle.join().unwrap();
             }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn finished_spare_counts_until_next_display_pass() -> crate::Result<()> {
+        let mut pool = DecoderPool::new(1, || {});
+        let mut holds = Vec::new();
+        for i in 0..3 {
+            if i == 2 {
+                pool.workers[0].cancel.stop();
+            }
+
+            let (release, wait) = mpsc::channel();
+            holds.push(release);
+            pool.slot(true)?.unwrap().start(
+                Handoff::new(Cancel::default(), Phase::Displaying),
+                Box::new(move || {
+                    wait.recv_timeout(TIMEOUT).unwrap();
+                    None
+                }),
+                Arc::new(|| {}),
+            )?;
+        }
+
+        let spare = pool.workers[2].handle.thread().id();
+        holds.pop().unwrap().send(())?;
+        let deadline = Instant::now() + TIMEOUT;
+        while !pool.has_idle() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+
+        pool.reap_finished();
+        assert_eq!(pool.slot(true)?.unwrap().handle.thread().id(), spare);
+        assert_eq!(pool.workers.len(), 3);
+        assert!(pool.closing.is_empty());
+        assert!(pool.trim_idle());
+        assert_eq!(pool.workers.len(), 2);
+        while !pool.closing[0].is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+
+        assert!(!pool.can_display());
+        assert!(pool.trim_idle());
+        pool.reap_finished();
+        assert!(pool.can_display());
+        let (tx, rx) = mpsc::channel();
+        let next = pool.display("tests/fixtures/oriented.jpg".into(), None, move |event| {
+            tx.send(event).is_ok()
+        })?;
+        assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Loaded { .. }));
+        assert_eq!(pool.workers.len(), 3);
+        drop(next);
+        for release in holds {
+            release.send(())?;
+        }
+
+        for worker in pool.into_workers() {
+            worker.join().unwrap();
         }
 
         Ok(())
