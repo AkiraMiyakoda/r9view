@@ -8,7 +8,7 @@ Right-click the viewer and choose **General…** or **Key Bindings…**. The two
 
 | Page | Values reset by **Reset this page** |
 | --- | --- |
-| General | Language, theme, fonts and all window restoration preferences |
+| General | Language, theme, fonts and single-instance mode and window restoration preferences |
 | Display | Initial zoom, filters, background, checkerboard, status, scrollbars, autoplay and transform duration |
 | Navigation | Sort, direction, wrapping, error skipping and transition settings |
 | Key Bindings | All actions and shortcuts |
@@ -60,6 +60,7 @@ Keys below use TOML dotted notation to identify their section. For example, `vie
 | `general.font_size` | Omitted | Integer or float from 1 to 256 pt. Omit to inherit size. Enabling custom size starts at 11 pt when unset. |
 | `window.remember_size` | `true` | Restore normal client dimensions. |
 | `window.remember_monitor` | `true` | Remember the monitor name. |
+| `window.single_instance` | `false` | Reuse one viewer on the session bus for subsequent launches. See [invocation](viewer.md#invocation). |
 | `window.remember_maximized` | `true` | Restore the maximized flag. |
 
 ### Display

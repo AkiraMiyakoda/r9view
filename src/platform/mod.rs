@@ -45,6 +45,7 @@ pub(crate) fn icon_pixels() -> Result<Pixmap> {
 }
 
 pub(crate) enum DesktopEvent {
+    Activate(Option<PathBuf>, String),
     Appearance(winit::window::Theme),
     Fonts(r9view::fonts::Fonts),
     RevealFailed(String),
@@ -89,6 +90,11 @@ impl<T: Send + 'static> CopyJob<T> {
 }
 
 pub(crate) trait Backend {
+    fn activate(&mut self, window: &Window, _token: String) {
+        window.set_minimized(false);
+        window.focus_window();
+    }
+
     fn copy(&mut self, pixels: Arc<image::RgbaImage>, orientation: r9view::render::Orientation) -> Result<()>;
     fn window_attributes(&self, position: Option<PhysicalPosition<i32>>) -> Result<WindowAttributes>;
     fn open_popup(&mut self, window: &Window, pos: (f64, f64)) -> Result<(Box<dyn NativeMenu>, f64)>;

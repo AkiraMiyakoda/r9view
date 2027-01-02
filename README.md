@@ -205,9 +205,12 @@ r9view photo.jpg               # Open a file and browse its neighbors
 r9view ~/Pictures              # Browse one folder, excluding subfolders
 r9view --x11 photo.jpg         # Use X11 or XWayland
 r9view --wayland photo.jpg     # Use native Wayland
+r9view --new-window photo.jpg  # Open independently even in single-instance mode
 ```
 
 By default, r9view prefers Wayland when available and otherwise uses X11. You can also drop a file or folder onto the window. Folders use natural filename order by default, so `photo2.jpg` comes before `photo10.jpg`.
+
+Each launch opens a separate window by default. To reuse one viewer, enable **Use a single instance** in **General** (`window.single_instance`) and restart. Use `--new-window` to compare images side by side.
 
 ### Default controls
 

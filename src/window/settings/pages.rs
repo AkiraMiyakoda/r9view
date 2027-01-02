@@ -137,6 +137,7 @@ fn general(ui: &mut Ui, c: &mut Config) {
         } else {
             g.font_size = None;
         }
+        toggle(ui, tr!("settings-single-instance"), &mut c.window.single_instance);
     });
 
     section(ui, tr!("settings-remember-window-settings"));

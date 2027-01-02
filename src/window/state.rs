@@ -216,6 +216,7 @@ mod tests {
         let all = state.document().to_string();
         for mask in 0..8 {
             let options = Window {
+                single_instance: false,
                 remember_size: mask & 1 != 0,
                 remember_monitor: mask & 2 != 0,
                 remember_maximized: mask & 4 != 0,

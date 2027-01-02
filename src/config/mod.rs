@@ -285,6 +285,7 @@ settings! {
         font_size: Option<f32>;
     }
     window: Window {
+        single_instance: bool;
         remember_size: bool;
         remember_monitor: bool;
         remember_maximized: bool;

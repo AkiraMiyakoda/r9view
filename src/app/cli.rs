@@ -20,6 +20,10 @@ pub struct Cli {
     #[arg(long, exclusive = true)]
     pub write_config: bool,
 
+    /// Open an independent viewer even when single-instance mode is enabled.
+    #[arg(long)]
+    pub new_window: bool,
+
     /// Image file or directory (natural sort by default, no subdirectories). Omit to open an empty window.
     #[arg(value_name = "PATH")]
     pub path: Option<PathBuf>,
@@ -30,6 +34,16 @@ mod tests {
     use clap::error::ErrorKind;
 
     use super::*;
+
+    #[test]
+    fn independent_window_is_opt_in() {
+        assert!(!Cli::try_parse_from(["r9view"]).unwrap().new_window);
+        let cli = Cli::try_parse_from(["r9view", "--new-window", "images"]).unwrap();
+        assert!(cli.new_window);
+        assert_eq!(cli.path, Some("images".into()));
+        assert!(Cli::try_parse_from(["r9view", "--write-config", "--new-window"]).is_err());
+    }
+
     #[test]
     fn reject_invalid_args() {
         for (args, error) in [

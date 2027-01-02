@@ -136,6 +136,7 @@ settings-dark = ダーク
 settings-font-family = フォント名
 settings-font-size = フォントサイズ
 settings-custom-font-size = フォントサイズを指定
+settings-single-instance = 多重起動を禁止する
 settings-remember-window-settings = ウィンドウの状態を記憶
 settings-window-size = サイズ
 settings-monitor = モニター
