@@ -536,8 +536,15 @@ impl View {
             }
 
             if desired != ready && self.svg_failed.is_none() {
-                decoder.request_svg(target)?;
-                self.svg_pending = Some(target);
+                match decoder.request_svg(target) {
+                    Ok(()) => self.svg_pending = Some(target),
+                    Err(error) => {
+                        // A closed worker cannot acknowledge this size.
+                        // Keep the uploaded texture and allow navigation.
+                        self.svg_failed = Some(target);
+                        eprintln!("SVG redraw: {error}");
+                    }
+                }
             }
         }
 
