@@ -42,6 +42,17 @@ use crate::window::Command;
 use crate::window::View;
 use crate::window::{self};
 
+type MoveRequest = (Direction, bool);
+
+// Only consume a queued move for the source that owns the delivered
+// result. A delayed spawn failure belongs to the waiting ID.
+fn accept_scan(
+    current: Option<u64>, queued: &mut Option<MoveRequest>, delivery: Option<(u64, std::io::Result<Folder>)>,
+) -> Option<(std::io::Result<Folder>, Option<MoveRequest>)> {
+    let (id, result) = delivery?;
+    (current == Some(id)).then(|| (result, queued.take()))
+}
+
 enum Load {
     StartupPipe,
     File,
@@ -102,7 +113,7 @@ enum Message {
     Desktop(DesktopEvent),
     Image(u64, Decoded),
     Dropped(std::result::Result<(PathBuf, Option<Folder>), String>),
-    Scanned(u64, std::io::Result<Folder>),
+    Scanned(u64, Option<std::io::Result<Folder>>),
     Prefetched(u64),
     DecoderIdle,
 }
@@ -159,7 +170,7 @@ struct App {
     next_id: u64,
     prefetch: Prefetch,
     folder_scans: FolderScans,
-    queued_navigation: Option<(Direction, bool)>,
+    queued_navigation: Option<MoveRequest>,
     navigation_target: Option<(PathBuf, Load)>,
     retired: RetiredDecoders,
     pending: Option<(Source, Load)>,
@@ -191,6 +202,8 @@ impl App {
     }
 
     fn replace_source(&mut self, source: Source) {
+        self.folder_scans.cancel();
+        self.queued_navigation = None;
         if let Some(previous) = self.current.replace(source) {
             self.prefetch.remember(previous, &mut self.retired);
         }
@@ -251,7 +264,7 @@ impl App {
         let Some(source) = &self.current else { return };
         let id = source.id;
         let tx = self.proxy.clone();
-        if let Err(e) = self.folder_scans.start(id, &source.path, move |result| {
+        if let Err(e) = self.folder_scans.start(id, &source.path, move |id, result| {
             let _ = tx.send_event(Message::Scanned(id, result));
         }) && self.queued_navigation.take().is_some()
         {
@@ -595,16 +608,15 @@ impl ApplicationHandler<Message> for App {
                 return;
             }
             Message::Scanned(id, result) => {
-                let result = self.folder_scans.finish(id, result);
-                if self.current.as_ref().is_none_or(|s| s.id != id) {
-                    return;
-                }
-
-                let Some(result) = result else {
-                    self.scan_folder();
+                // Refill capacity even when the event belongs to an old source.
+                let delivery = self.folder_scans.finish(id, result);
+                let Some((result, queued)) = accept_scan(
+                    self.current.as_ref().map(|s| s.id),
+                    &mut self.queued_navigation,
+                    delivery,
+                ) else {
                     return;
                 };
-                let queued = self.queued_navigation.take();
                 match result {
                     Ok(folder) => {
                         self.folder = Some(folder);
@@ -936,6 +948,7 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
         Some((path, folder)) => (Some(Source::start(&mut prefetch, path, 0, &proxy)?), folder, None),
         None => (None, None, None),
     };
+    let folder_scans = FolderScans::new(desktop.as_ref().map(Desktop::handle));
     let mut app = App {
         theme: None,
         desktop,
@@ -944,7 +957,7 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
         current,
         next_id: 1,
         prefetch,
-        folder_scans: FolderScans::default(),
+        folder_scans,
         queued_navigation: None,
         navigation_target: None,
         retired: RetiredDecoders::default(),

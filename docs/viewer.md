@@ -58,6 +58,14 @@ Descending order reverses the whole comparison. Natural sorting puts `photo2.jpg
 - **Unreadable candidates.** With `skip_errors = true`, opening a directory tries later candidates without wrapping. Navigation continues in the requested direction, respecting wrapping and visiting at most the other candidates once. A direct file open never substitutes a neighbor. Disabling skipping stops on the first failure.
 - **Refresh.** Navigation follows a snapshot. There is no continuous directory watcher. A successful export triggers a rescan of the current source directory. If a scan was already pending, the application discards its stale result and requests a fresh scan.
 
+### Background scans
+
+The viewer starts one directory read on demand. Committing a replacement cancels the old read and discards its waiting request, even when the new source already has a directory snapshot. A failed open keeps the displayed source and its scan. A second slot lets a new read proceed while an obsolete call drains. Both slots count until their threads have been joined. At capacity the viewer keeps only the most recent request, without starting a waiting thread. Every completion, including an obsolete result or a caught Rust panic, frees capacity before the viewer checks which result to display.
+
+Cancellation is cooperative. The scan checks between directory entries, around metadata reads, before and after sorting, while indexing and before delivery. An operating system call blocked on storage and a sort already in progress run until control returns. Repeated saves invalidate a running result once, even after publication. A queued read picks up changes when it starts. Only the current source can refresh the neighbor plan or consume the queued navigation direction.
+
+One independent drop resolver can run alongside both background scans. At exit the viewer discards the waiting request, signals all running scans and shares one 500 ms deadline across directory reads, display decoders and prefetch. Saving retains its own shutdown policy.
+
 ## Pointer and keyboard behavior
 
 The [keymap](configuration.md#shortcut-reference) defines viewer shortcuts. Pointer gestures and menu traversal have their own rules.

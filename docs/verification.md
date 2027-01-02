@@ -34,6 +34,10 @@ The ignored tests require a wgpu adapter, Japanese font support, a private D-Bus
 LIBHEIF_PLUGIN_PATH="$(mktemp -d)" dbus-run-session -- cargo +1.92.0 test --locked -- --ignored
 ```
 
+### Directory scan scheduling
+
+Run `cargo test --locked --bin r9view app::folder::`. [Channel-driven tests](../src/app/folder/concurrent.rs) hold two reads, replace the pending target 100 times and resolve a directory drop independently. A thread-local destructor holds the last stage of exit so an early result cannot free a slot. Other cases cover duplicate submissions, enumeration checkpoints, stale and failed opens, save coalescing, one-shot navigation, active and cancelled panics, deferred launch failure and shutdown. The [save test](../src/app/folder.rs) also holds a completed result across two saves.
+
 ### Display failure injection
 
 Run `cargo test --locked --lib panic_`. The submitting test attaches a one-shot fault to the next display. Bounded channels verify a single terminal event, retained pixels, recovery at a new SVG size and reuse of the same worker. Cases include snapshot restore, stale input, parked and in-flight promotion, unselected speculation, cancellation and a panicking callback. The process panic hook remains installed, so injected panics can appear in logs.
