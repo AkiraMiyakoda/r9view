@@ -130,8 +130,13 @@ permissions.
 A release tag must match the package version in Cargo.toml, for example
 `v0.3.0` for version `0.3.0`. Tagged builds use Debian revision `1`.
 Other builds include the workflow run number and attempt and sort below
-the tagged Debian package for the same version. The workflow does not
-publish a GitHub Release.
+the tagged Debian package for the same version.
+
+Pushing a matching tag also creates a draft GitHub Release with the four
+files and a first-parent changelog since the previous version tag.
+Edit the overview and acknowledgements in the draft, review the change
+list, and publish manually in GitHub Releases. Reruns refresh draft assets only.
+Published releases are skipped. Manual workflow runs only build artifacts.
 
 ### Build a local AppImage (x86-64)
 

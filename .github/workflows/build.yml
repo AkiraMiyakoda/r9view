@@ -106,3 +106,81 @@ jobs:
             dist/SHA256SUMS
           compression-level: 0
           if-no-files-found: error
+
+  draft:
+    name: Prepare release draft
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check release state
+        # Drafts are only visible with write access.
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+            jq -r --arg tag "$GITHUB_REF_NAME" '.[] | select(.tag_name == $tag) | .draft')
+          case "$state" in
+            '') echo 'state=new' ;;
+            true) echo 'state=draft' ;;
+            false) echo 'state=published' ;;
+            *) exit 1 ;;
+          esac >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: steps.release.outputs.state == 'new'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Collect changes since the previous release tag
+        if: steps.release.outputs.state == 'new'
+        run: |
+          previous=$(git describe --first-parent --tags --match 'v[0-9]*' --abbrev=0 HEAD^ || true)
+          git log --first-parent --format='%s%x09%b' "${previous:+$previous..}HEAD" |
+            awk -F '\t' '
+              NF < 2 { next }
+              $1 ~ /^Merge pull request #[0-9]+ / && $2 != "" {
+                split($1, parts, " ")
+                print "- " $2 " (" parts[4] ")"
+                next
+              }
+              { print "- " $1 }
+            ' > changes.md
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.release.outputs.state != 'published'
+        with:
+          pattern: r9view-*-linux-amd64
+          merge-multiple: true
+          path: dist
+
+      - name: Create draft or refresh its assets
+        if: steps.release.outputs.state != 'published'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          STATE: ${{ steps.release.outputs.state }}
+        run: |
+          (cd dist && sha256sum --check SHA256SUMS)
+          assets=(dist/*.deb dist/*.AppImage dist/*.tar.gz dist/SHA256SUMS)
+          if [[ "$STATE" == draft ]]; then
+            [[ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" == true ]] || exit 1
+            gh release upload "$GITHUB_REF_NAME" --clobber "${assets[@]}"
+          else
+            {
+              echo '## Overview'
+              echo
+              echo '<!-- Add release highlights here. -->'
+              printf "\n## What's Changed\n\n"
+              cat changes.md
+              printf '\n## Acknowledgements\n\n<!-- Add acknowledgements here. -->\n'
+            } > notes.md
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+              --title "r9view $GITHUB_REF_NAME" --notes-file notes.md "${assets[@]}"
+          fi
