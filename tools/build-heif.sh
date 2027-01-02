@@ -5,9 +5,14 @@ prefix=$(realpath -m "${1:?usage: build-heif.sh PREFIX}")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
-curl -fsSL https://codeload.github.com/strukturag/libheif/tar.gz/refs/tags/v1.21.2 -o source.tar.gz
-echo '79996de959d28ca82ef070c382304683f5cdaf04cbe2953a74587160a3710a36  source.tar.gz' | sha256sum -c -
-tar xf source.tar.gz
+if [ -n "${LIBHEIF_SOURCE:-}" ]; then
+    cp -R "$LIBHEIF_SOURCE" libheif-1.21.2
+else
+    curl -fsSL https://codeload.github.com/strukturag/libheif/tar.gz/refs/tags/v1.21.2 -o source.tar.gz
+    echo '79996de959d28ca82ef070c382304683f5cdaf04cbe2953a74587160a3710a36  source.tar.gz' | sha256sum -c -
+    install -Dm644 source.tar.gz "$prefix/src/libheif.tar.gz"
+    tar xf source.tar.gz
+fi
 cmake -S libheif-1.21.2 -B build -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
     -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \

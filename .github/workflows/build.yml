@@ -69,6 +69,9 @@ jobs:
           tools/build-deb.sh
           tools/build-appimage.sh
 
+      - name: Collect sources and rebuild instructions
+        run: tools/build-sources.sh
+
       - name: Verify and collect packages
         env:
           LABEL: ${{ steps.versions.outputs.label }}
@@ -76,6 +79,7 @@ jobs:
           mkdir dist
           mv target/r9view_*_amd64.deb dist/
           mv target/r9view-x86_64.AppImage "dist/r9view-$LABEL-x86_64.AppImage"
+          mv target/r9view-source.tar.gz "dist/r9view-$LABEL-source.tar.gz"
           cd dist
           dpkg-deb --extract ./*.deb deb
           desktop-file-validate deb/usr/share/applications/r9view.desktop
@@ -85,7 +89,12 @@ jobs:
           for file in bin/r9view lib/r9view/libheif/libheif-libde265.so; do
             cmp "deb/usr/$file" "squashfs-root/usr/$file"
           done
-          sha256sum ./*.deb ./*.AppImage > SHA256SUMS
+          notices=deb/usr/share/doc/r9view/licenses
+          diff -qr "$notices" squashfs-root/usr/share/licenses --exclude=appimage
+          test -s squashfs-root/usr/share/licenses/appimage/libfuse.txt
+          test -s "$notices/THIRD_PARTY.md"
+          test -s "$notices"/rust/epaint_default_fonts-*/UFL.txt
+          sha256sum ./*.deb ./*.AppImage ./*.tar.gz > SHA256SUMS
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -93,6 +102,7 @@ jobs:
           path: |
             dist/*.deb
             dist/*.AppImage
+            dist/*.tar.gz
             dist/SHA256SUMS
           compression-level: 0
           if-no-files-found: error

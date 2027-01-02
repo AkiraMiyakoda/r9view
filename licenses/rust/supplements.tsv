@@ -1,0 +1,16 @@
+accesskit-0.24.1	accesskit.txt	https://github.com/AccessKit/accesskit/blob/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-MIT
+alloc-stdlib-0.2.4	alloc-stdlib.txt	https://github.com/dropbox/rust-alloc-no-stdlib/blob/ae42d22078b98549e987d2f03d12df7b984fde47/LICENSE
+ecolor-0.34.3	egui.txt	https://github.com/emilk/egui/blob/65cb282a198d2dd72b6ca2346cc73eba45b7a830/LICENSE-MIT
+egui-0.34.3	egui.txt	https://github.com/emilk/egui/blob/65cb282a198d2dd72b6ca2346cc73eba45b7a830/LICENSE-MIT
+egui-wgpu-0.34.3	egui.txt	https://github.com/emilk/egui/blob/65cb282a198d2dd72b6ca2346cc73eba45b7a830/LICENSE-MIT
+egui-winit-0.34.3	egui.txt	https://github.com/emilk/egui/blob/65cb282a198d2dd72b6ca2346cc73eba45b7a830/LICENSE-MIT
+emath-0.34.3	egui.txt	https://github.com/emilk/egui/blob/65cb282a198d2dd72b6ca2346cc73eba45b7a830/LICENSE-MIT
+epaint-0.34.3	egui.txt	https://github.com/emilk/egui/blob/65cb282a198d2dd72b6ca2346cc73eba45b7a830/LICENSE-MIT
+epaint_default_fonts-0.34.3	egui.txt	https://github.com/emilk/egui/blob/65cb282a198d2dd72b6ca2346cc73eba45b7a830/LICENSE-MIT
+fluent-langneg-0.13.1	fluent-langneg.txt	https://github.com/projectfluent/fluent-langneg-rs/blob/7fdc590466ea63ca2367ac10fb1b881fe561f1a8/LICENSE-MIT
+gpu-descriptor-0.3.2	gpu-descriptor.txt	https://github.com/zakarumych/gpu-descriptor/blob/bb28b4e55b742e0ea3e7a0968e7ee6287ba0e06a/license/MIT
+gpu-descriptor-types-0.2.0	gpu-descriptor.txt	https://github.com/zakarumych/gpu-descriptor/blob/9f2fb9546591322e7b77ee1e79385e01effd85e4/license/MIT
+hexf-parse-0.2.1	CC0-1.0	https://github.com/lifthrasiir/hexf/tree/4225763d744183d720f575ae96d04161b4d08ea0
+intl_pluralrules-7.0.2	Apache-2.0	https://github.com/zbraniecki/pluralrules/tree/d0715d5b7cca72e228d6e6c4de154bd30dfdd06a
+profiling-1.0.18	profiling.txt	https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT
+spirv-0.4.0+sdk-1.4.341.0	Apache-2.0	https://github.com/gfx-rs/rspirv/tree/8afc3d0ac8e158128cd1410bb2e4b4c26ab11bb4
