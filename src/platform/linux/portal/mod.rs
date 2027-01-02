@@ -75,14 +75,19 @@ impl Portal {
         });
     }
 
-    pub(crate) fn open(&self, window: Arc<Window>, current: Option<&Path>) {
-        let directory = chooser::directory(current);
+    pub(crate) fn open(&self, window: Arc<Window>, current: Option<&Path>, remembered: Option<&Path>) {
+        let current = current.map(Path::to_owned);
+        let remembered = remembered.map(Path::to_owned);
         let emit = self.emit.clone();
         self.runtime.spawn(async move {
             // Raw handles cannot cross an await point in a Send future.
-            let parent = tokio::task::spawn_blocking(move || identifier(window)).await;
+            let parent = tokio::task::spawn_blocking(move || {
+                let directory = chooser::directory(current.as_deref(), remembered.as_deref());
+                (identifier(window), directory)
+            })
+            .await;
             let result = match parent {
-                Ok(id) => chooser::open(id, directory).await,
+                Ok((id, directory)) => chooser::open(id, directory).await,
                 Err(e) => Err(e.to_string()),
             };
             emit(DesktopEvent::Selected(result));

@@ -267,7 +267,7 @@ On first launch, r9view creates [config.toml](assets/config.toml) and [keymap.to
 
 In **Key Bindings**, search for an action, click **+**, then press a key combination or turn the mouse wheel. If another action uses the shortcut, you can move it. Click **×** to remove a binding. Saved shortcuts take effect immediately. Restart r9view to apply other settings or changes made directly to the files.
 
-r9view stores window state separately in `$XDG_STATE_HOME/r9view/window.toml`, normally `~/.local/state/r9view/window.toml`.
+r9view stores window state and the last folder selected in the Open dialog in `$XDG_STATE_HOME/r9view/window.toml`, normally `~/.local/state/r9view/window.toml`.
 
 For example, to enlarge pixel art with sharp edges and use area averaging for smaller previews, update the existing `[view]` section in `config.toml`:
 

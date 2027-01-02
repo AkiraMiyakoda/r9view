@@ -335,6 +335,14 @@ impl View {
         self.window.id()
     }
 
+    pub(crate) fn open_directory(&self) -> Option<&Path> {
+        self.state.open_directory.as_deref()
+    }
+
+    pub(crate) fn remember_selection(&mut self, file: &Path) {
+        self.state.open_directory = file.parent().map(Path::to_owned);
+    }
+
     pub(crate) fn parent_window(&self) -> Arc<Window> {
         self.window.clone()
     }

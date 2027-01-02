@@ -18,7 +18,7 @@ Copy and Save As capture the frame and committed orientation when invoked. Neith
 
 ## File chooser and local paths
 
-The portal Open dialog is modal and requests one file. Its initial directory is the absolute parent of the current source or the process working directory for an empty viewer. The Images filter includes lowercase and uppercase patterns for the [recognized suffixes](media.md#format-selection). All files permits direct opening of other names. An empty selection or cancellation leaves the viewer unchanged.
+The portal Open dialog is modal and requests one file. Its initial directory is the absolute parent of the current source when viewing an image. An empty viewer starts in the folder of the last file selected in the Open dialog, even after a restart. If that folder is unknown or no longer available, it uses the process working directory. The Images filter includes lowercase and uppercase patterns for the [recognized suffixes](media.md#format-selection). All files permits direct opening of other names. An empty selection or cancellation leaves the viewer unchanged.
 
 Portal selections and Wayland drops use local file URIs. The parser accepts absolute forms such as `file:///tmp/a%20b.png`, `file:/tmp/a.png` and `file://localhost/tmp/a.png`. It percent-decodes Unix path bytes, rejects decoded NUL bytes and requires literal question marks and number signs in filenames to be escaped. Remote hosts and relative paths are rejected. An outgoing file drag offers an absolute, percent-encoded URI with a CRLF terminator.
 

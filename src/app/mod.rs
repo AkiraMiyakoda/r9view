@@ -435,7 +435,11 @@ impl App {
             return;
         };
         self.choosing = true;
-        desktop.open(view.parent_window(), self.current.as_ref().map(|s| s.path.as_path()));
+        desktop.open(
+            view.parent_window(),
+            self.current.as_ref().map(|s| s.path.as_path()),
+            view.open_directory(),
+        );
     }
 }
 
@@ -528,7 +532,13 @@ impl ApplicationHandler<Message> for App {
             Message::Desktop(DesktopEvent::Selected(result)) => {
                 self.choosing = false;
                 match result {
-                    Ok(Some(path)) => self.load(path, Load::File),
+                    Ok(Some(path)) => {
+                        if let Some(view) = &mut self.view {
+                            view.remember_selection(&path);
+                        }
+
+                        self.load(path, Load::File);
+                    }
                     Ok(None) => {}
                     Err(e) => self.show_error(fl!(LOADER, "error-chooser", reason = e)),
                 }

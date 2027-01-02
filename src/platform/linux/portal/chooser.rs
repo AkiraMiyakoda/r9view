@@ -16,10 +16,13 @@ use r9view::i18n::LOADER;
 
 use crate::platform::linux::uri::local_path;
 
-pub(super) fn directory(current: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn directory(current: Option<&Path>, remembered: Option<&Path>) -> Option<PathBuf> {
     match current {
         Some(path) => std::path::absolute(path).ok()?.parent().map(Path::to_owned),
-        None => std::env::current_dir().ok(),
+        None => remembered
+            .filter(|dir| dir.is_dir())
+            .map(Path::to_owned)
+            .or_else(|| std::env::current_dir().ok()),
     }
 }
 
@@ -71,8 +74,16 @@ mod tests {
 
     #[test]
     fn initial_directory() {
-        assert_eq!(directory(None), std::env::current_dir().ok());
-        assert_eq!(directory(Some(Path::new("/tmp/a b/img.png"))), Some("/tmp/a b".into()));
+        assert_eq!(directory(None, Some(Path::new("/"))), Some("/".into()));
+        assert_eq!(
+            directory(None, Some(Path::new("/dev/null"))),
+            std::env::current_dir().ok()
+        );
+        assert_eq!(directory(None, None), std::env::current_dir().ok());
+        assert_eq!(
+            directory(Some(Path::new("/tmp/a b/img.png")), Some(Path::new("/"))),
+            Some("/tmp/a b".into())
+        );
     }
 
     #[test]
