@@ -125,9 +125,9 @@ impl Cached {
 }
 
 impl Snapshot {
-    fn prepare(path: &Path, cancel: &Cancel) -> Result<Option<Self>, String> {
+    fn prepare(path: &Path, cancel: &Cancel) -> pool::Outcome {
         if cancel.stopped() {
-            return Ok(None);
+            return Err(pool::Failure::Cancelled);
         }
 
         let Some(before) = stamp(path).filter(|s| s.len <= crate::config::image_cache_limit() as u64) else {
@@ -135,11 +135,18 @@ impl Snapshot {
             return Ok(None);
         };
         let data = read(path, "prefetch", cancel);
-        if cancel.stopped() || stamp(path) != Some(before) {
+        if cancel.stopped() {
+            return Err(pool::Failure::Cancelled);
+        }
+
+        if stamp(path) != Some(before) {
             return Ok(None);
         }
 
-        let (prepared, info) = data.map_err(|e| e.to_string())?;
+        let (prepared, info) = data.map_err(|e| pool::Failure::Decode {
+            stamp: before,
+            message: e.to_string(),
+        })?;
         let image = match prepared {
             Prepared::Svg(document) => Cached::Svg {
                 document,
@@ -265,7 +272,16 @@ impl Decoder {
                 Initial::Snapshot(saved) => Some(saved),
                 Initial::Promoted(job) => match job.wait(&stop) {
                     Ok(saved) => saved,
-                    Err(e) => {
+                    Err(pool::Failure::Decode { stamp: failed, message }) => {
+                        if !stop.stopped() && stamp(&path) == Some(failed) {
+                            emit(Decoded::Failed(format!("{}: {message}", path.display())));
+                            return;
+                        }
+
+                        None
+                    }
+                    Err(pool::Failure::Cancelled) => return,
+                    Err(pool::Failure::Worker(e)) => {
                         emit(Decoded::Failed(format!("{}: {e}", path.display())));
                         return;
                     }

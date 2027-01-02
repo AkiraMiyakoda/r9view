@@ -17,7 +17,13 @@ use super::Decoder;
 use super::Snapshot;
 
 const MAX_WORKERS: usize = 2;
-type Outcome = Result<Option<Snapshot>, String>;
+pub(super) enum Failure {
+    Decode { stamp: super::Stamp, message: String },
+    Worker(&'static str),
+    Cancelled,
+}
+
+pub(super) type Outcome = Result<Option<Snapshot>, Failure>;
 type Task = Box<dyn FnOnce() -> Outcome + Send>;
 
 struct Job {
@@ -41,7 +47,7 @@ impl Worker {
         let handle = thread::Builder::new().name("image-prefetch".into()).spawn(move || {
             while let Ok(job) = jobs.recv() {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.decode))
-                    .unwrap_or_else(|_| Err("prefetch decoder panicked".into()));
+                    .unwrap_or_else(|_| Err(Failure::Worker("prefetch decoder panicked")));
                 let _ = job.result.try_send(result);
                 running.store(false, Ordering::Release);
                 // Also wake the planner when a cancelled job frees a slot.
@@ -175,14 +181,15 @@ impl PrefetchJob {
     // retire it even if the codec on the pool thread is stuck in a syscall.
     pub(super) fn wait(self, stop: &Cancel) -> Outcome {
         loop {
-            if stop.stopped() {
-                return Ok(None);
+            if stop.stopped() || self.cancel.stopped() {
+                return Err(Failure::Cancelled);
             }
 
             match self.receiver.recv_timeout(std::time::Duration::from_millis(5)) {
+                Ok(_) if self.cancel.stopped() => return Err(Failure::Cancelled),
                 Ok(result) => return result,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(_) => return Err("prefetch worker stopped".into()),
+                Err(_) => return Err(Failure::Worker("prefetch worker stopped")),
             }
         }
     }
@@ -196,6 +203,92 @@ mod tests {
     use crate::decoder::RetiredDecoders;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn failed_job(path: &std::path::Path) -> crate::Result<(PrefetchPool, PrefetchJob)> {
+        std::fs::write(path, b"bad")?;
+        let (tx, rx) = mpsc::channel();
+        let mut pool = PrefetchPool::default();
+        let job = pool.submit(path.to_owned(), move || tx.send(()).unwrap())?.unwrap();
+        rx.recv_timeout(TIMEOUT)?;
+        Ok((pool, job))
+    }
+
+    fn promote(job: PrefetchJob) -> crate::Result<Decoded> {
+        let (tx, rx) = mpsc::channel();
+        let _decoder = job.activate(move |e| tx.send(e).is_ok())?;
+        Ok(rx.recv_timeout(TIMEOUT)?)
+    }
+
+    #[test]
+    fn failed_prefetch_reloads_replaced_file_on_promotion() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("img.png");
+        let (_pool, job) = failed_job(&path)?;
+        let fixture = "tests/fixtures/checker.png";
+        std::fs::copy(fixture, &path)?;
+        let Decoded::Loaded { first, .. } = promote(job)? else {
+            panic!("expected updated PNG")
+        };
+        assert_eq!(first.dimensions(), (512, 512));
+        assert_eq!(*first, crate::load(fixture)?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_prefetch_revalidates_deleted_file() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("img.png");
+        let (_pool, job) = failed_job(&path)?;
+        std::fs::remove_file(&path)?;
+        let Decoded::Failed(message) = promote(job)? else {
+            panic!()
+        };
+        assert_eq!(
+            message,
+            format!("{}: {}", path.display(), std::fs::File::open(&path).unwrap_err())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_prefetch_preserves_error_for_unchanged_file() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("img.png");
+        let (_pool, mut job) = failed_job(&path)?;
+        // Mark the actual failure so a second decode cannot satisfy this assertion.
+        let Err(Failure::Decode { stamp, message }) = job.receiver.try_recv()? else {
+            panic!()
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.try_send(Err(Failure::Decode {
+            stamp,
+            message: format!("original {message}"),
+        }))
+        .unwrap();
+        job.receiver = rx;
+        let Decoded::Failed(error) = promote(job)? else {
+            panic!()
+        };
+        assert_eq!(error, format!("{}: original {message}", path.display()));
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_failure_is_silent_and_never_cached() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("img.png");
+        let (_pool, job) = failed_job(&path)?;
+        assert!(job.snapshot().is_none());
+        let (pool, job) = failed_job(&path)?;
+        drop(pool);
+        let (tx, rx) = mpsc::channel();
+        let _display = job.activate(move |e| tx.send(e).is_ok())?;
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        Ok(())
+    }
 
     fn blocked(pool: &mut PrefetchPool) -> (PrefetchJob, mpsc::Sender<()>, mpsc::Receiver<()>) {
         let (started, entered) = mpsc::channel();
