@@ -17,8 +17,18 @@ concurrency:
 
 jobs:
   build:
-    name: Release packages (amd64)
-    runs-on: ubuntu-22.04
+    name: Release packages (${{ matrix.deb }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - deb: amd64
+            arch: x86_64
+            runner: ubuntu-22.04
+          - deb: arm64
+            arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -59,7 +69,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: packages-amd64
+          key: packages-${{ matrix.deb }}
           cache-targets: false
 
       - name: Build both packages
@@ -75,12 +85,15 @@ jobs:
       - name: Verify and collect packages
         env:
           LABEL: ${{ steps.versions.outputs.label }}
+          DEB_ARCH: ${{ matrix.deb }}
+          ARCH: ${{ matrix.arch }}
         run: |
           mkdir dist
-          mv target/r9view_*_amd64.deb dist/
-          mv target/r9view-x86_64.AppImage "dist/r9view-$LABEL-x86_64.AppImage"
-          mv target/r9view-source.tar.gz "dist/r9view-$LABEL-source.tar.gz"
+          mv target/r9view_*_${DEB_ARCH}.deb dist/
+          mv target/r9view-$ARCH.AppImage "dist/r9view-$LABEL-$ARCH.AppImage"
+          mv target/r9view-source.tar.gz "dist/r9view-$LABEL-$DEB_ARCH-source.tar.gz"
           cd dist
+          test "$(dpkg-deb --field ./*.deb Architecture)" = "$DEB_ARCH"
           dpkg-deb --extract ./*.deb deb
           desktop-file-validate deb/usr/share/applications/r9view.desktop
           deb/usr/bin/r9view --help
@@ -98,7 +111,7 @@ jobs:
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: r9view-${{ steps.versions.outputs.label }}-linux-amd64
+          name: r9view-${{ steps.versions.outputs.label }}-linux-${{ matrix.deb }}
           path: |
             dist/*.deb
             dist/*.AppImage
@@ -156,9 +169,8 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: steps.release.outputs.state != 'published'
         with:
-          pattern: r9view-*-linux-amd64
-          merge-multiple: true
-          path: dist
+          pattern: r9view-*-linux-*
+          path: artifacts
 
       - name: Create draft or refresh its assets
         if: steps.release.outputs.state != 'published'
@@ -167,6 +179,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
           STATE: ${{ steps.release.outputs.state }}
         run: |
+          mkdir dist
+          for arch in amd64 arm64; do
+            dir="artifacts/r9view-${GITHUB_REF_NAME#v}-linux-$arch"
+            (cd "$dir" && sha256sum --check SHA256SUMS)
+            mv "$dir"/*.deb "$dir"/*.AppImage "$dir"/*.tar.gz dist/
+            cat "$dir/SHA256SUMS" >> dist/SHA256SUMS
+          done
           (cd dist && sha256sum --check SHA256SUMS)
           assets=(dist/*.deb dist/*.AppImage dist/*.tar.gz dist/SHA256SUMS)
           if [[ "$STATE" == draft ]]; then

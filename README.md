@@ -113,7 +113,7 @@ dependencies. The default Cargo build still uses the system libheif.
 Open [Build](https://github.com/AkiraMiyakoda/r9view/actions/workflows/build.yml)
 in GitHub Actions and select **Run workflow** to build a branch or tag.
 The workflow also runs on pull requests to main, pushes to main and tags
-starting with `v`. Each successful run provides a Linux amd64 artifact
+starting with `v`. Each successful run provides separate Linux amd64 and arm64 artifacts, each
 containing a Debian package, an AppImage, a matching source archive and `SHA256SUMS`.
 
 Extract the archive and run these commands in the extracted directory.
@@ -132,13 +132,13 @@ A release tag must match the package version in Cargo.toml, for example
 Other builds include the workflow run number and attempt and sort below
 the tagged Debian package for the same version.
 
-Pushing a matching tag also creates a draft GitHub Release with the four
-files and a first-parent changelog since the previous version tag.
+Pushing a matching tag also creates a draft GitHub Release with both sets of packages,
+architecture-specific source archives, a combined `SHA256SUMS` and a first-parent changelog since the previous version tag.
 Edit the overview and acknowledgements in the draft, review the change
 list, and publish manually in GitHub Releases. Reruns refresh draft assets only.
 Published releases are skipped. Manual workflow runs only build artifacts.
 
-### Build a local AppImage (x86-64)
+### Build a local AppImage (x86-64 or ARM64)
 
 Use Ubuntu 22.04 for the oldest supported build environment. Install the
 base dependencies above except for the AVIF and HEIF packages. Use Rust
@@ -149,7 +149,7 @@ sudo apt install cmake curl meson ninja-build nasm libde265-dev squashfs-tools p
 tools/build-avif.sh "$PWD/target/avif"
 tools/build-heif.sh "$PWD/target/heif"
 tools/build-appimage.sh
-./target/r9view-x86_64.AppImage photo.jpg
+./target/r9view-$(uname -m).AppImage photo.jpg
 ```
 
 The packaging script checks the AppImage runtime against a pinned SHA-256.
@@ -162,11 +162,11 @@ instead of compiling a second copy. Regular Cargo builds are unchanged.
 The AppImage uses the host's FreeType, Fontconfig, graphics drivers, fonts
 and desktop services.
 Install `libde265-0` for HEVC images. If FUSE is unavailable, use
-`./target/r9view-x86_64.AppImage --appimage-extract-and-run photo.jpg`.
+`./target/r9view-$(uname -m).AppImage --appimage-extract-and-run photo.jpg`.
 For public distribution, also supply the corresponding library sources
 and rebuild materials for the statically linked components.
 
-### Build a local Debian package (amd64)
+### Build a local Debian package (amd64 or arm64)
 
 Build on Ubuntu 22.04 to target Debian 12 and Ubuntu 22.04 or later.
 Use the same base dependencies and private codec builds as for the
@@ -180,7 +180,7 @@ tools/build-heif.sh "$PWD/target/heif"
 tools/build-deb.sh
 ```
 
-Install the resulting file with `sudo apt install ./target/r9view_0.3.0-1~local2_amd64.deb`,
+Install the resulting file with `sudo apt install ./target/r9view_0.3.0-1~local2_$(dpkg --print-architecture).deb`,
 substituting the filename printed by the script. The package installs
 `/usr/bin/r9view`, a desktop launcher and a private HEVC plugin.
 APT normally installs the recommended `libde265-0` decoder. If you skip

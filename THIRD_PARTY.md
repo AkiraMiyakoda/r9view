@@ -43,7 +43,7 @@ extracting. The archive contains the project, its exact Git revision,
 toolchain information, Cargo dependencies in `vendor/`, Cargo configuration
 and the native source archives in `sources/`.
 
-Use Ubuntu 22.04 amd64 with the Rust version recorded in `TOOLCHAIN`.
+Use Ubuntu 22.04 on the matching architecture (amd64 or arm64) with the Rust version recorded in `TOOLCHAIN`.
 Install the system build packages listed in the Build workflow. From the
 extracted project root, run the following commands. The AVIF build
 downloads its checked sources again. The same archives are in `sources/`.
@@ -72,7 +72,7 @@ to the absolute path of the new runtime before repackaging.
 
 ## Release checklist
 
-Publish the matching source archive and checksums next to both binaries
+Publish the matching source archive and checksums next to the binaries for each architecture
 with the same access and no extra charge. Keep sources available for as
 long as the binaries are offered. An expiring CI artifact alone cannot
 serve as the source download for a permanent release. Review changed

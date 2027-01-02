@@ -2,7 +2,6 @@
 # Build a Debian package from the same codecs as the AppImage.
 set -eu
 cd "$(dirname "$0")/.."
-[ "$(dpkg --print-architecture)" = amd64 ] || { echo 'Requires an amd64 builder' >&2; exit 1; }
 target=$(realpath -m "${CARGO_TARGET_DIR:-target}")
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -25,7 +24,7 @@ size=$(du -sk "$app/usr" | cut -f1)
 cat > "$app/DEBIAN/control" <<CONTROL
 Package: r9view
 Version: $version
-Architecture: amd64
+Architecture: $deb_arch
 Section: graphics
 Priority: optional
 Maintainer: r9view <AkiraMiyakoda@users.noreply.github.com>
@@ -38,6 +37,6 @@ Description: GPU-accelerated image viewer for Wayland and X11
  Install libde265-0 to decode HEVC images in HEIC and HEIF files.
 CONTROL
 (cd "$app" && find usr -type f -print0 | sort -z | xargs -0 md5sum > DEBIAN/md5sums)
-out="$target/r9view_${version}_amd64.deb"
+out="$target/r9view_${version}_${deb_arch}.deb"
 dpkg-deb --root-owner-group -Zxz --build "$app" "$out"
 sha256sum "$out"
