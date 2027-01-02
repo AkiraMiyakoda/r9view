@@ -234,6 +234,16 @@ enum Initial {
     Promoted(PrefetchJob),
 }
 
+/// Sendable endpoints only. Native media is created inside run and stays local.
+struct Display {
+    path: PathBuf,
+    emit: Box<dyn Fn(Decoded) -> bool + Send>,
+    requests: mpsc::Receiver<Request>,
+    shared: Arc<Mutex<Option<Snapshot>>>,
+    export: Arc<OnceLock<formats::Svg>>,
+    stop: Cancel,
+}
+
 impl Decoder {
     pub fn spawn(path: PathBuf, emit: impl Fn(Decoded) -> bool + Send + 'static) -> std::io::Result<Self> {
         Self::start(path, Initial::File, emit)
@@ -254,180 +264,198 @@ impl Decoder {
     fn start(
         path: PathBuf, initial: Initial, emit: impl Fn(Decoded) -> bool + Send + 'static,
     ) -> std::io::Result<Self> {
+        let (mut decoder, display) = Self::endpoints(path, Cancel::default(), emit);
+        decoder.worker = Some(thread::Builder::new().name("image-decode".into()).spawn(move || {
+            display.run(initial);
+        })?);
+        Ok(decoder)
+    }
+
+    fn endpoints(path: PathBuf, cancel: Cancel, emit: impl Fn(Decoded) -> bool + Send + 'static) -> (Self, Display) {
         let (request, requests) = mpsc::sync_channel(1);
-        let snapshot = Arc::new(Mutex::new(None));
-        let shared = snapshot.clone();
-        let document = Arc::new(OnceLock::new());
-        let export = document.clone();
-        let cancel = Cancel::default();
-        let stop = cancel.clone();
-        let worker = thread::Builder::new().name("image-decode".into()).spawn(move || {
-            let emit = |event| !stop.stopped() && emit(event);
-            if stop.stopped() {
-                return;
-            }
+        let decoder = Self {
+            cancel,
+            document: Arc::new(OnceLock::new()),
+            snapshot: Arc::new(Mutex::new(None)),
+            request: Some(request),
+            worker: None,
+        };
+        let display = Display {
+            path,
+            emit: Box::new(emit),
+            requests,
+            shared: decoder.snapshot.clone(),
+            export: decoder.document.clone(),
+            stop: decoder.cancel.clone(),
+        };
+        (decoder, display)
+    }
+}
 
-            let saved = match initial {
-                Initial::File => None,
-                Initial::Snapshot(saved) => Some(saved),
-                Initial::Promoted(job) => match job.wait(&stop) {
-                    Ok(saved) => saved,
-                    Err(pool::Failure::Decode { stamp: failed, message }) => {
-                        if !stop.stopped() && stamp(&path) == Some(failed) {
-                            emit(Decoded::Failed(format!("{}: {message}", path.display())));
-                            return;
-                        }
+impl Display {
+    fn run(self, initial: Initial) {
+        let Self { path, emit, requests, shared, export, stop } = self;
+        let emit = |event| !stop.stopped() && emit(event);
+        if stop.stopped() {
+            return;
+        }
 
-                        None
-                    }
-                    Err(pool::Failure::Cancelled) => return,
-                    Err(pool::Failure::Worker(e)) => {
-                        emit(Decoded::Failed(format!("{}: {e}", path.display())));
+        let saved = match initial {
+            Initial::File => None,
+            Initial::Snapshot(saved) => Some(saved),
+            Initial::Promoted(job) => match job.wait(&stop) {
+                Ok(saved) => saved,
+                Err(pool::Failure::Decode { stamp: failed, message }) => {
+                    if !stop.stopped() && stamp(&path) == Some(failed) {
+                        emit(Decoded::Failed(format!("{}: {message}", path.display())));
                         return;
                     }
-                },
-            };
-            if stop.stopped() {
-                return;
-            }
 
-            let mut rendered = None;
-            let before = stamp(&path);
-            let loaded = saved
-                .filter(|saved| Some(saved.stamp) == before)
-                .and_then(|saved| saved.restore(&path, &stop, &mut rendered))
-                .map(|data| {
-                    let _ = writeln!(std::io::stdout(), "[display] reuse snapshot {path:?}");
-                    Ok(data)
-                });
-            let (prepared, info) = match loaded.unwrap_or_else(|| read(&path, "display", &stop)) {
-                Ok(data) => data,
-                Err(e) => {
+                    None
+                }
+                Err(pool::Failure::Cancelled) => return,
+                Err(pool::Failure::Worker(e)) => {
                     emit(Decoded::Failed(format!("{}: {e}", path.display())));
                     return;
                 }
-            };
-            if stop.stopped() {
+            },
+        };
+        if stop.stopped() {
+            return;
+        }
+
+        let mut rendered = None;
+        let before = stamp(&path);
+        let loaded = saved
+            .filter(|saved| Some(saved.stamp) == before)
+            .and_then(|saved| saved.restore(&path, &stop, &mut rendered))
+            .map(|data| {
+                let _ = writeln!(std::io::stdout(), "[display] reuse snapshot {path:?}");
+                Ok(data)
+            });
+        let (prepared, info) = match loaded.unwrap_or_else(|| read(&path, "display", &stop)) {
+            Ok(data) => data,
+            Err(e) => {
+                emit(Decoded::Failed(format!("{}: {e}", path.display())));
                 return;
             }
+        };
+        if stop.stopped() {
+            return;
+        }
 
-            let (media, document) = match prepared {
-                Prepared::Raster(media) => (media, None),
-                Prepared::Svg(svg) => {
-                    if !emit(Decoded::SvgReady(svg.dimensions())) {
-                        return;
-                    }
-                    let Ok(Request::Svg(size)) = requests.recv() else {
-                        return;
-                    };
-                    if stop.stopped() {
-                        return;
-                    }
-
-                    let pixels = rendered.filter(|p| p.dimensions() == size).map_or_else(
-                        || timed(&stop, &path, "display", "render-svg", || svg.render(size)).map(Arc::new),
-                        Ok,
-                    );
-                    match pixels {
-                        Ok(first) => (Media { first, animation: None }, Some(svg)),
-                        Err(e) => {
-                            emit(Decoded::Failed(format!("{}: {e}", path.display())));
-                            return;
-                        }
-                    }
+        let (media, document) = match prepared {
+            Prepared::Raster(media) => (media, None),
+            Prepared::Svg(svg) => {
+                if !emit(Decoded::SvgReady(svg.dimensions())) {
+                    return;
                 }
-            };
-            if let Some(svg) = &document {
-                let _ = export.set(svg.clone());
-            }
-
-            if let Some(stamp) = before {
-                let saved = Snapshot {
-                    stamp,
-                    image: match &document {
-                        Some(svg) => Cached::Svg {
-                            document: svg.clone(),
-                            rendered: Some(media.first.clone()),
-                        },
-                        None => Cached::raster(&media),
-                    },
-                    info: info.clone(),
+                let Ok(Request::Svg(size)) = requests.recv() else {
+                    return;
                 };
-                if saved.bytes() <= crate::config::image_cache_limit() {
-                    *shared.lock().unwrap() = Some(saved);
+                if stop.stopped() {
+                    return;
                 }
-            }
-            let (playback, animation) = media.animation.unzip();
-            if !emit(Decoded::Loaded {
-                first: media.first,
-                svg_size: document.as_ref().map(|svg| svg.dimensions()),
-                info,
-                playback,
-            }) {
-                return;
-            }
 
-            if let Some(svg) = document {
-                while let Ok(Request::Svg(size)) = requests.recv()
-                    && !stop.stopped()
-                {
-                    let frame = svg.render(size).map(Arc::new).map_err(|e| e.to_string());
-                    if let Ok(pixels) = &frame
-                        && let Some(saved) = shared.lock().unwrap().as_mut()
-                        && let Cached::Svg { rendered, .. } = &mut saved.image
-                    {
-                        *rendered = Some(pixels.clone());
-                    }
-
-                    if !emit(Decoded::SvgFrame(frame)) {
-                        break;
+                let pixels = rendered.filter(|p| p.dimensions() == size).map_or_else(
+                    || timed(&stop, &path, "display", "render-svg", || svg.render(size)).map(Arc::new),
+                    Ok,
+                );
+                match pixels {
+                    Ok(first) => (Media { first, animation: None }, Some(svg)),
+                    Err(e) => {
+                        emit(Decoded::Failed(format!("{}: {e}", path.display())));
+                        return;
                     }
                 }
-                return;
             }
-            let Some(mut animation) = animation else {
-                return;
+        };
+        if let Some(svg) = &document {
+            let _ = export.set(svg.clone());
+        }
+
+        if let Some(stamp) = before {
+            let saved = Snapshot {
+                stamp,
+                image: match &document {
+                    Some(svg) => Cached::Svg {
+                        document: svg.clone(),
+                        rendered: Some(media.first.clone()),
+                    },
+                    None => Cached::raster(&media),
+                },
+                info: info.clone(),
             };
-            while let Ok(request) = requests.recv()
+            if saved.bytes() <= crate::config::image_cache_limit() {
+                *shared.lock().unwrap() = Some(saved);
+            }
+        }
+        let (playback, animation) = media.animation.unzip();
+        if !emit(Decoded::Loaded {
+            first: media.first,
+            svg_size: document.as_ref().map(|svg| svg.dimensions()),
+            info,
+            playback,
+        }) {
+            return;
+        }
+
+        if let Some(svg) = document {
+            while let Ok(Request::Svg(size)) = requests.recv()
                 && !stop.stopped()
             {
-                let cached = animation.is_cached();
-                let frame = match request {
-                    Request::Next => animation.read_next(),
-                    Request::Replay => animation.replay().map(Some),
-                    _ => break,
-                };
-                if !cached
-                    && animation.is_cached()
+                let frame = svg.render(size).map(Arc::new).map_err(|e| e.to_string());
+                if let Ok(pixels) = &frame
                     && let Some(saved) = shared.lock().unwrap().as_mut()
-                    && let Cached::Raster {
-                        replay: Some(replay), ..
-                    } = &mut saved.image
+                    && let Cached::Svg { rendered, .. } = &mut saved.image
                 {
-                    replay.complete(&animation);
+                    *rendered = Some(pixels.clone());
                 }
 
-                match frame {
-                    Ok(next) => {
-                        if !emit(Decoded::Next(next)) {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        emit(Decoded::PlaybackFailed(format!("{}: {e}", path.display())));
+                if !emit(Decoded::SvgFrame(frame)) {
+                    break;
+                }
+            }
+            return;
+        }
+        let Some(mut animation) = animation else {
+            return;
+        };
+        while let Ok(request) = requests.recv()
+            && !stop.stopped()
+        {
+            let cached = animation.is_cached();
+            let frame = match request {
+                Request::Next => animation.read_next(),
+                Request::Replay => animation.replay().map(Some),
+                _ => break,
+            };
+            if !cached
+                && animation.is_cached()
+                && let Some(saved) = shared.lock().unwrap().as_mut()
+                && let Cached::Raster {
+                    replay: Some(replay), ..
+                } = &mut saved.image
+            {
+                replay.complete(&animation);
+            }
+
+            match frame {
+                Ok(next) => {
+                    if !emit(Decoded::Next(next)) {
                         break;
                     }
                 }
+                Err(e) => {
+                    emit(Decoded::PlaybackFailed(format!("{}: {e}", path.display())));
+                    break;
+                }
             }
-        })?;
-        Ok(Self {
-            cancel,
-            document,
-            snapshot,
-            request: Some(request),
-            worker: Some(worker),
-        })
+        }
     }
+}
+
+impl Decoder {
 
     // Only the consumption of a ready frame grants another decode.
     pub fn request_next(&self) -> crate::Result<()> {
