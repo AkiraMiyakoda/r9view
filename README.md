@@ -108,6 +108,31 @@ Only the plugin links to the system's `libde265.so.0`. Users can install
 without it. Treat this runtime package as optional when generating package
 dependencies. The default Cargo build still uses the system libheif.
 
+### Build a local AppImage (x86-64)
+
+Use Ubuntu 22.04 for the oldest supported build environment. Install the
+base dependencies above except for the AVIF and HEIF packages. Use Rust
+1.92 or newer, then run these commands from the repository root.
+
+```sh
+sudo apt install cmake curl meson ninja-build nasm libde265-dev squashfs-tools python3
+tools/build-avif.sh "$PWD/target/avif"
+tools/build-heif.sh "$PWD/target/heif"
+tools/build-appimage.sh
+./target/r9view-x86_64.AppImage photo.jpg
+```
+
+The packaging script checks the AppImage runtime against a pinned SHA-256.
+Set `APPIMAGE_RUNTIME` to a matching local runtime to avoid downloading it.
+The upstream continuous release can change. Review the new runtime before
+updating the checksum.
+
+The AppImage uses the host's graphics drivers, fonts and desktop services.
+Install `libde265-0` for HEVC images. If FUSE is unavailable, use
+`./target/r9view-x86_64.AppImage --appimage-extract-and-run photo.jpg`.
+For public distribution, also supply the corresponding library sources
+and rebuild materials for the statically linked components.
+
 ### Install for your user account
 
 To put the executable in Cargo's bin directory and add a desktop launcher, run:

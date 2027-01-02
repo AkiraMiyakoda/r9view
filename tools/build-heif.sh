@@ -18,3 +18,4 @@ cmake -S libheif-1.21.2 -B build -DCMAKE_BUILD_TYPE=Release \
     -DWITH_EXAMPLES=OFF -DWITH_GDK_PIXBUF=OFF -DBUILD_TESTING=OFF
 cmake --build build --target heif-libde265 --parallel "${JOBS:-4}"
 cmake --install build
+install -Dm644 libheif-1.21.2/COPYING "$prefix/share/licenses/libheif/COPYING"
