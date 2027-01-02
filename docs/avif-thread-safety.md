@@ -2,7 +2,7 @@
 
 ## Summary
 
-**Inconclusive. Keep the current worker-local decoder.** The pinned Linux implementation looks compatible with a synchronized, exclusive handoff between calls. The public APIs reviewed give no general migration guarantee. The current Rust ownership of the registered callback also needs a separate aliasing argument. The experiments below establish observable behavior on one platform. They cannot justify a blanket unsafe trait implementation.
+**Inconclusive. Keep the current worker-local decoder.** The pinned Linux implementation looks compatible with a synchronized, exclusive handoff between calls. The public APIs reviewed give no general migration guarantee. The [worker-local I/O correction](#worker-local-io-correction) addresses the original callback registration and borrowing concerns. The experiments below establish observable behavior on one platform. They cannot justify a blanket unsafe trait implementation.
 
 ## Scope and assumptions
 
@@ -50,9 +50,39 @@ The [public header](https://github.com/AOMediaCodec/libavif/blob/v1.3.0/include/
 - [dav1d.h](https://github.com/videolan/dav1d/blob/1.5.3/include/dav1d/dav1d.h) documents context ownership and closing. I found no same-thread close requirement or explicit sequential handoff guarantee. Default initialization and independent contexts show no dependency on the lifetime of the opening thread. Preserve default callbacks, logging and CPU settings. A process-wide override or thread-affine allocator would change the analysis.
 - The [Rust dav1d wrapper](https://docs.rs/dav1d/latest/src/dav1d/lib.rs.html) implements Send for its generic decoder. Its allocator and wrapper invariants cover a different ownership graph. It cannot establish the validity of r9view's libavif I/O pointer.
 
-## Rust FFI and custom I/O audit
+## Worker-local I/O correction
 
-The actual names are `Decoder(NonNull<avifDecoder>, Box<RangeReader>)` and `read_range`. The wrapper owns one native allocation. The local pointer copies in open and next_frame are non-owning. The iterator captures one owner, calls next_frame exclusively and copies the output into a Rust image before returning. Drop calls avifDecoderDestroy before field destruction, including on early returns after registration. Keep the library loaded and the I/O allocation alive throughout teardown. No codec image reference or RGBA output pointer may outlive its call.
+The original review covered commit `2975599`. The baseline sections and transfer probe below describe that revision. The following changes apply to the [current AVIF wrapper](../src/formats/avif.rs) after the audit. The thread-transfer verdict remains **Inconclusive**.
+
+### Ownership and registration
+
+Previously the decoder retained a pointer derived from a mutable borrow of a Box that later moved into the frame iterator. Stable heap placement alone did not establish the validity of that borrow. The callback also borrowed the header together with the mutable input state.
+
+The reader now starts in a Box before native allocation. Failure to create the native decoder drops that Box normally. On success, `Box::into_raw` transfers the allocation to a named `NonNull<RangeReader>` field alongside the native decoder handle. The wrapper assumes both destruction obligations before parsing. Moving it into the iterator moves only those handles. The registration pointer is a direct cast of the allocation pointer. The C layout places the I/O header at offset zero, so the inverse cast retains the allocation's provenance. Never derive the registered address through a new borrow of the header.
+
+### Callback invariants
+
+The decoder must serialize reads without reentry. Each read loads the size hint through the raw header pointer and borrows only the cursor and scratch vector as disjoint mutable fields. The output record must be separately writable. The native caller must finish with the previous nonpersistent range before issuing another read. The vector can then grow. Its returned data remains valid until that next read or destruction.
+
+The callback checks bounds before subtraction and reserves capacity before resizing. Reserve, seek and read errors return native status codes. The concrete reader uses checked positions and fallible I/O. The non-unwinding C ABI terminates the process on an unexpected escaping panic. It cannot unwind through libavif. Keep future callbacks free of panic paths and foreign reentry.
+
+### Destruction and failures
+
+Rust owns the I/O allocation throughout. The destroy callback is null. Decoder drop calls avifDecoderDestroy while the header, cursor, input and final range are live. Only after that call returns may the owner reconstruct and drop the original Box exactly once. Creating another owner or reclaiming the reader during a callback would break this ordering.
+
+Parse, track selection and initial dimension errors return through the local owner. After construction the frame iterator owns the same destructor. An error during frame validation, input, cancellation or RGB conversion leaves that iterator responsible for cleanup until dropped. A still, an abandoned stream and an exhausted animation all use this path. The returned RGBA image owns its pixels independently.
+
+### Verification of the correction
+
+- Rust 1.92.0 on x86-64 Linux passed the locked all-target check, standard tests and Clippy with warnings denied. The file and memory paths agreed on pixels, dimensions, delays and play counts for the still and all three sequence frames. Tests also exercised invalid input, truncation before and after parse, early drop, cancellation and repeated file owner release.
+- Nightly Miri with strict provenance passed `cargo +nightly miri test --locked --lib callback_ranges_without_native_decoder` with `MIRIFLAGS=-Zmiri-strict-provenance`. This directly exercised the registered Rust function pointer including EOF, flags, arbitrary offsets, short reads at the boundary, zero length, buffer growth and reclamation. Native code was outside this test.
+- Nine AVIF library tests passed with the static C AddressSanitizer builds described below. Leak detection was disabled. Valgrind was unavailable. Allocation exhaustion, source-selection failure, dimension rejection and RGB conversion failure were reviewed by control flow without fault injection.
+
+The public native migration contract, callback scheduling in other builds and cancellation ownership on promotion remain open. The original experimental probe in this document uses the former tuple fields and must be reproduced on its historical baseline.
+
+## Rust FFI and custom I/O audit at the original revision
+
+The original names were `Decoder(NonNull<avifDecoder>, Box<RangeReader>)` and `read_range`. The wrapper owns one native allocation. The local pointer copies in open and next_frame are non-owning. The iterator captures one owner, calls next_frame exclusively and copies the output into a Rust image before returning. Drop calls avifDecoderDestroy before field destruction, including on early returns after registration. Keep the library loaded and the I/O allocation alive throughout teardown. No codec image reference or RGBA output pointer may outlive its call.
 
 `#[repr(C)]` puts avifIO first. The registered pointer is derived from the whole reader. The default zeroed fields leave destroy absent and persistent false. read_range casts back to the enclosing type, takes exclusive access, rejects flags and past-EOF offsets, truncates reads, resizes scratch storage and writes a borrowed range. At EOF the logical length is zero. The next callback may clear or reallocate that vector. C must finish using the previous range first. Direct reads in the inspected source are synchronous and serial. Concurrent callbacks, reentrancy, unwinding across C or a retained borrow during mutation would violate this design.
 
@@ -111,11 +141,11 @@ Append the diagnostic listing below to the temporary copy of src/formats/avif.rs
 
 ## Limitations and unresolved questions
 
-The source review found no concrete native affinity obstacle in the default one-thread path. A public guarantee for caller changes across every covered function remains outstanding. The aliasing and callback unwind review remains open. Inputs with changing files, forced allocation failures, a truncated AV1 payload during handoff, custom callbacks, alternate allocators and all SIMD variants were not exhaustively exercised. Thread-local scratch on an individual call could be harmless. Retaining its address across calls would be a blocker. Neither matching pixels nor ASan can settle this distinction for all executions.
+The source review found no concrete native affinity obstacle in the default one-thread path. A public guarantee for caller changes across every covered function remains outstanding. The original callback concerns are addressed in the worker-local correction above. Any future transfer still needs a separate review. Inputs with changing files, forced allocation failures, a truncated AV1 payload during handoff, custom callbacks, alternate allocators and all SIMD variants were not exhaustively exercised. Thread-local scratch on an individual call could be harmless. Retaining its address across calls would be a blocker. Neither matching pixels nor ASan can settle this distinction for all executions.
 
 ## Recommendation
 
-Keep the current replay path pending a separate review of the registered pointer and a written upstream contract or a narrowly maintained implementation proof. A future restricted experiment could use a private build marker emitted only by a controlled source build verifying both hashes, generated headers, archive provenance and codec options. Check the actual selected backend and single-thread settings before opening any codec. Reject unsupported builds for live transfer and use replay there. A version string alone cannot enforce those constraints. Obtain a Rust ownership review before drafting a SAFETY justification.
+Keep the current replay path pending a written upstream contract or a narrowly maintained implementation proof. A future restricted experiment could use a private build marker emitted only by a controlled source build verifying both hashes, generated headers, archive provenance and codec options. Check the actual selected backend and single-thread settings before opening any codec. Reject unsupported builds for live transfer and use replay there. A version string alone cannot enforce those constraints. Obtain a Rust ownership review before drafting a SAFETY justification.
 
 ## Re-audit requirements
 
