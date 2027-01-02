@@ -83,6 +83,12 @@ impl Prefetch {
         }
     }
 
+    // Only an explicit destination change abandons a detached receiver.
+    // Taking a target temporarily for retry keeps its published result.
+    pub fn retain_deferred(&mut self, target: Option<&Path>) {
+        self.deferred.take_if(|job| Some(job.path()) != target);
+    }
+
     pub fn retry_target(
         &mut self, target: &mut Option<(PathBuf, super::Load)>, can_navigate: bool,
     ) -> Option<(PathBuf, super::Load)> {
@@ -222,7 +228,7 @@ impl Prefetch {
     ) -> std::io::Result<Decoder> {
         // Detach the ID before attempting promotion. A delayed ready event
         // must never take the receiver away from a blocked display request.
-        self.deferred.take_if(|job| job.path() != path);
+        self.retain_deferred(Some(path));
         if let Some((_, job)) = self.active.take_if(|(_, job)| job.path() == path) {
             self.deferred = Some(job);
         }
@@ -269,19 +275,14 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_secs(5);
 
-    type IdleNotice = mpsc::Receiver<mpsc::Receiver<()>>;
+    type IdleNotice = mpsc::Receiver<()>;
 
     // Hold a cancelled display inside its callback while the spare retires.
     fn saturated() -> r9view::Result<(Prefetch, Decoder, mpsc::Sender<()>, IdleNotice)> {
         let (wake, idle) = mpsc::channel();
         let mut plan = Prefetch {
             pool: DecoderPool::new(0, move || {
-                thread_local! {
-                    static UNTIL_EXIT:std::cell::RefCell<Option<mpsc::Sender<()>>>=const{std::cell::RefCell::new(None)};
-                }
-                let (guard, exit) = mpsc::channel();
-                UNTIL_EXIT.set(Some(guard));
-                let _ = wake.send(exit);
+                let _ = wake.send(());
             }),
             ..Default::default()
         };
@@ -302,23 +303,157 @@ mod tests {
     }
 
     #[test]
+    fn deferred_navigation_follows_only_committed_moves() -> r9view::Result<()> {
+        use r9view::config::Navigation;
+
+        use super::super::step_navigation;
+
+        for action in ["back", "replace", "retry", "exit"] {
+            let dir = tempfile::tempdir()?;
+            let [a, b, c] = ["a.gif", "b.png", "c.png"].map(|name| dir.path().join(name));
+            std::fs::copy("tests/fixtures/decode/cycle.gif", &a)?;
+            for path in [&b, &c] {
+                std::fs::copy("tests/fixtures/checker.png", path)?;
+            }
+
+            let folder = Folder::read_with(
+                dir.path(),
+                &Navigation {
+                    wrap: false,
+                    ..Default::default()
+                },
+            )?;
+            let (tx, idle) = mpsc::channel();
+            let mut plan = Prefetch {
+                pool: DecoderPool::new(0, move || {
+                    let _ = tx.send(());
+                }),
+                ..Default::default()
+            };
+            let (tx, rx) = mpsc::channel();
+            let current = plan.display(&a, move |e| tx.send(e).is_ok())?;
+            assert!(matches!(rx.recv_timeout(LIMIT)?, Decoded::Loaded { .. }));
+            plan.targets.push(b.clone());
+            plan.pending.push_back(0);
+            let (tx, rx) = mpsc::channel();
+            assert!(plan.start(41, move || tx.send(()).unwrap()));
+            rx.recv_timeout(LIMIT)?;
+            idle.recv_timeout(LIMIT)?;
+            let (tx, rx) = mpsc::channel();
+            let other = plan.display(&a, move |e| tx.send(e).is_ok())?;
+            assert!(matches!(rx.recv_timeout(LIMIT)?, Decoded::Loaded { .. }));
+            let mut retired = RetiredDecoders::default();
+            let mut pending = None;
+            let mut target = None;
+            assert!(step_navigation(
+                &folder,
+                &a,
+                Direction::Next,
+                &mut pending,
+                &mut target,
+                &mut retired,
+                &mut plan
+            ));
+            for _ in 0..4 {
+                let (path, load) = plan.retry_target(&mut target, retired.can_navigate()).unwrap();
+                assert_eq!(path, b);
+                assert!(
+                    plan.display(&path, |_| panic!())
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                );
+                target = Some((path, load));
+                plan.ready(41);
+                assert!(plan.active.is_none() && plan.cached.is_empty());
+                assert_eq!(plan.deferred.as_ref().unwrap().path(), b);
+            }
+
+            match action {
+                "back" | "replace" => {
+                    let direction = if action == "back" {
+                        Direction::Previous
+                    } else {
+                        Direction::Next
+                    };
+                    assert!(step_navigation(
+                        &folder,
+                        &a,
+                        direction,
+                        &mut pending,
+                        &mut target,
+                        &mut retired,
+                        &mut plan
+                    ));
+                    assert!(plan.deferred.is_none());
+                    assert_eq!(target.as_ref().map(|(p, _)| p), (action == "replace").then_some(&c));
+                }
+                "retry" => {
+                    std::fs::remove_file(&c)?;
+                    let boundary = Folder::read_with(
+                        dir.path(),
+                        &Navigation {
+                            wrap: false,
+                            ..Default::default()
+                        },
+                    )?;
+                    assert!(!step_navigation(
+                        &boundary,
+                        &a,
+                        Direction::Next,
+                        &mut pending,
+                        &mut target,
+                        &mut retired,
+                        &mut plan
+                    ));
+                    assert_eq!(plan.deferred.as_ref().unwrap().path(), b);
+                    drop(other);
+                    idle.recv_timeout(LIMIT)?;
+                    let (path, _) = plan.retry_target(&mut target, true).unwrap();
+                    let (tx, rx) = mpsc::channel();
+                    let selected = plan.display(&path, move |e| tx.send(e).is_ok())?;
+                    assert!(matches!(rx.recv_timeout(LIMIT)?, Decoded::Loaded { .. }));
+                    assert!(plan.deferred.is_none());
+                    drop(selected);
+                }
+                _ => assert!(plan.deferred.is_some()),
+            }
+
+            plan.ready(41);
+            assert!(plan.cached.is_empty());
+            current.request_next()?;
+            for worker in plan.into_workers() {
+                worker.join().unwrap();
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn retry_after_spare_exit_without_input() -> r9view::Result<()> {
         let (mut plan, current, release, idle) = saturated()?;
-        let path = Path::new("tests/fixtures/oriented.jpg");
+        let path = Path::new("tests/fixtures/decode/cycle.gif");
         let spare = plan.display(path, |_| true)?;
         drop(spare);
-        let exit = idle.recv_timeout(LIMIT)?;
+        idle.recv_timeout(LIMIT)?;
         assert!(plan.trim_idle());
         let mut target = Some((path.to_owned(), super::super::Load::File));
-        assert!(matches!(
-            exit.recv_timeout(LIMIT),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        ));
-        // This is the deadline pass. No display or user event is delivered.
-        let (next, _) = plan.retry_target(&mut target, true).unwrap();
-        assert!(plan.pool.can_display());
+        // Simulate only scheduled deadline passes. An exit during a pass
+        // must leave a deadline armed until the next collection.
+        let deadline = std::time::Instant::now() + LIMIT;
         let (tx, rx) = mpsc::channel();
-        let display = plan.display(&next, move |e| tx.send(e).is_ok())?;
+        let display = loop {
+            let (next, load) = plan.retry_target(&mut target, true).unwrap();
+            let events = tx.clone();
+            match plan.display(&next, move |e| events.send(e).is_ok()) {
+                Ok(display) => break display,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => target = Some((next, load)),
+                Err(e) => return Err(e.into()),
+            }
+
+            assert!(plan.trim_idle());
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        };
         assert!(matches!(rx.recv_timeout(LIMIT)?, Decoded::Loaded { .. }));
         assert!(!plan.trim_idle());
         assert!(target.is_none());

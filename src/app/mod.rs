@@ -78,7 +78,7 @@ impl Load {
 // starts. A boundary leaves the pending decode and its retry policy intact.
 fn step_navigation(
     folder: &Folder, current: &Path, direction: Direction, pending: &mut Option<(Source, Load)>,
-    target: &mut Option<(PathBuf, Load)>, retired: &mut RetiredDecoders,
+    target: &mut Option<(PathBuf, Load)>, retired: &mut RetiredDecoders, prefetch: &mut Prefetch,
 ) -> bool {
     let origin = match pending {
         Some((source, Load::Navigate { .. })) => source.path.as_path(),
@@ -94,6 +94,7 @@ fn step_navigation(
     }
 
     *target = (path != current).then_some((path, load));
+    prefetch.retain_deferred(target.as_ref().map(|(path, _)| path.as_path()));
     true
 }
 
@@ -296,6 +297,7 @@ impl App {
                 &mut self.pending,
                 &mut self.navigation_target,
                 &mut self.retired,
+                &mut self.prefetch,
             ) && let Some(view) = &mut self.view
             {
                 view.navigation_started(repeat);
@@ -1023,6 +1025,7 @@ mod tests {
         };
         let folder = Folder::read_with(dir.path(), &order)?;
         let mut retired = RetiredDecoders::default();
+        let mut prefetch = Prefetch::default();
         let mut target = None;
         let (path, load) = Load::navigate(&folder, &first, Direction::Next).unwrap();
         let decoder = Decoder::spawn(path.clone(), |_| true)?;
@@ -1036,7 +1039,15 @@ mod tests {
             (Direction::Previous, None),
             (Direction::Previous, None),
         ] {
-            step_navigation(&folder, &first, direction, &mut pending, &mut target, &mut retired);
+            step_navigation(
+                &folder,
+                &first,
+                direction,
+                &mut pending,
+                &mut target,
+                &mut retired,
+                &mut prefetch,
+            );
             assert!(pending.is_none());
             assert_eq!(target.as_ref().map(|(p, _)| p), expected);
         }
@@ -1051,6 +1062,7 @@ mod tests {
             &mut pending,
             &mut target,
             &mut retired,
+            &mut prefetch,
         );
         assert_eq!(pending.as_ref().unwrap().0.id, 6);
         assert!(target.is_none());

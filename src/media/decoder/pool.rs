@@ -766,6 +766,7 @@ mod tests {
                 blocked.recv_timeout(TIMEOUT).unwrap();
             }));
             let (ready, notice) = mpsc::channel();
+            let (pixels, probe) = mpsc::channel();
             let (trace, events) = mpsc::channel();
             let cancel = Cancel::default();
             let stop = cancel.clone();
@@ -777,6 +778,13 @@ mod tests {
                     Box::new(move |local| {
                         crate::animation::trace::SINK.set(Some(trace));
                         let result = Snapshot::speculate(&source, &stop, local);
+                        if kind == "cancel"
+                            && let Ok(Some(saved)) = &result
+                            && let Cached::Raster { first, .. } = &saved.image
+                        {
+                            pixels.send(Arc::downgrade(first)).unwrap();
+                        }
+
                         if let Err(Failure::Decode { stamp, .. }) = result {
                             return Err(Failure::Decode {
                                 stamp,
@@ -806,7 +814,10 @@ mod tests {
 
             if kind == "cancel" {
                 let gate = job.gate.clone();
+                let first = probe.recv_timeout(TIMEOUT)?;
+                assert!(first.upgrade().is_some());
                 drop(job);
+                assert!(first.upgrade().is_none());
                 assert!(gate.cancel.stopped());
                 resume.send(())?;
             } else {
