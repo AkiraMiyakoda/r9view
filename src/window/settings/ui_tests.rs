@@ -65,6 +65,11 @@ impl Dialog {
     }
 
     pub(super) fn click(&mut self, label: &str) {
+        self.click_and_release(label);
+        self.frame(vec![]);
+    }
+
+    fn click_and_release(&mut self, label: &str) {
         let pos = self.position(label);
         self.frame(vec![Event::PointerMoved(pos)]);
         for pressed in [true, false] {
@@ -75,8 +80,6 @@ impl Dialog {
                 modifiers: Default::default(),
             }]);
         }
-
-        self.frame(vec![]);
     }
 
     fn press(&mut self, key: Key) {
@@ -90,6 +93,34 @@ impl Dialog {
             }]);
         }
     }
+}
+
+#[test]
+fn sidebar_version() {
+    let mut ui = Dialog::new();
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    assert!(ui.position(version).y > ui.position("r9view").y);
+    ui.click_and_release(version);
+    assert!(
+        ui.output
+            .platform_output
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if text == version))
+    );
+    assert!(!ui.editor.dirty());
+
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500., 420.))),
+        ..Default::default()
+    };
+    let compact = ui.ctx.run_ui(input, |root| ui.editor.show(root));
+    assert!(
+        !compact
+            .shapes
+            .iter()
+            .any(|s| { matches!(&s.shape, egui::Shape::Text(t) if ["r9view", version].contains(&t.galley.text())) })
+    );
 }
 
 #[test]

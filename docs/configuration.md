@@ -6,6 +6,8 @@
 
 Right-click the viewer and choose **General…** or **Key Bindings…**. The two commands open different pages of a single nonmodal settings window. Reopening it selects the requested page and retains pending edits. Its initial logical size is 720 × 520, with a minimum of 560 × 360, both multiplied by the initial UI font scale.
 
+Click the version number below the r9view name in the sidebar to copy it to the clipboard. The compact sidebar hides both the name and version.
+
 | Page | Values reset by **Reset this page** |
 | --- | --- |
 | General | Language, theme, fonts and single-instance mode and window restoration preferences |
