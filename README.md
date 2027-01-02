@@ -108,6 +108,31 @@ Only the plugin links to the system's `libde265.so.0`. Users can install
 without it. Treat this runtime package as optional when generating package
 dependencies. The default Cargo build still uses the system libheif.
 
+### Download Linux packages from CI
+
+Open [Build](https://github.com/AkiraMiyakoda/r9view/actions/workflows/build.yml)
+in GitHub Actions and select **Run workflow** to build a branch or tag.
+The workflow also runs on pull requests to main, pushes to main and tags
+starting with `v`. Each successful run provides a Linux amd64 artifact
+containing a Debian package, an AppImage and `SHA256SUMS`.
+
+Extract the archive and run these commands in the extracted directory.
+
+```sh
+sha256sum -c SHA256SUMS
+chmod +x ./*.AppImage
+```
+
+Use `sudo apt install ./r9view_*.deb` to install the Debian package or
+run the AppImage directly. The artifact archive does not preserve executable
+permissions.
+
+A release tag must match the package version in Cargo.toml, for example
+`v0.3.0` for version `0.3.0`. Tagged builds use Debian revision `1`.
+Other builds include the workflow run number and attempt and sort below
+the tagged Debian package for the same version. The workflow does not
+publish a GitHub Release.
+
 ### Build a local AppImage (x86-64)
 
 Use Ubuntu 22.04 for the oldest supported build environment. Install the

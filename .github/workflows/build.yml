@@ -4,6 +4,7 @@ on:
   pull_request:
     branches: [main]
   push:
+    tags: ["v*"]
     branches: [main]
   workflow_dispatch:
 
@@ -16,22 +17,82 @@ concurrency:
 
 jobs:
   build:
-    name: cargo build
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    name: Release packages (amd64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-rust
-      - name: Build with static AVIF and JPEG decoding
+
+      - name: Select Rust and package versions
+        id: versions
         run: |
-          sudo apt-get install -y --no-install-recommends cmake meson ninja-build nasm
-          tools/build-avif.sh "$RUNNER_TEMP/avif"
-          export PKG_CONFIG_PATH="$RUNNER_TEMP/avif/lib/pkgconfig"
-          export LIBAVIF_STATIC=1 LIBJPEG_STATIC=1
-          cargo build --locked --release --bin r9view
-          readelf -d target/release/r9view > "$RUNNER_TEMP/dynamic.txt"
-          if grep -E "NEEDED.*lib(avif|dav1d|jpeg)\.so" "$RUNNER_TEMP/dynamic.txt"; then
-            exit 1
+          msrv=$(sed -n 's/^rust-version = "\([^"]*\)".*/\1/p' Cargo.toml)
+          if [[ "$msrv" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            msrv="$msrv.0"
           fi
+          rustup toolchain install "$msrv" --profile minimal
+          rustup override set "$msrv"
+          version=$(cargo pkgid --locked | sed 's/.*[@#]//')
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+              echo "::error::Expected tag v$version for this Cargo.toml"
+              exit 1
+            fi
+            revision=1
+            label="$version"
+          else
+            revision="1~ci${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+            label="$version-ci${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          fi
+          echo "DEB_REVISION=$revision" >> "$GITHUB_ENV"
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang libclang-dev cmake curl meson ninja-build nasm \
+            libjpeg-turbo8-dev libde265-dev libfontconfig1-dev libfreetype-dev \
+            libwayland-dev libxkbcommon-dev dpkg-dev squashfs-tools desktop-file-utils python3
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: packages-amd64
+          cache-targets: false
+
+      - name: Build both packages
+        run: |
+          tools/build-avif.sh "$PWD/target/avif"
+          tools/build-heif.sh "$PWD/target/heif"
+          tools/build-deb.sh
+          tools/build-appimage.sh
+
+      - name: Verify and collect packages
+        env:
+          LABEL: ${{ steps.versions.outputs.label }}
+        run: |
+          mkdir dist
+          mv target/r9view_*_amd64.deb dist/
+          mv target/r9view-x86_64.AppImage "dist/r9view-$LABEL-x86_64.AppImage"
+          cd dist
+          dpkg-deb --extract ./*.deb deb
+          desktop-file-validate deb/usr/share/applications/r9view.desktop
+          deb/usr/bin/r9view --help
+          ./*.AppImage --appimage-extract-and-run --help
+          ./*.AppImage --appimage-extract >/dev/null
+          for file in bin/r9view lib/r9view/libheif/libheif-libde265.so; do
+            cmp "deb/usr/$file" "squashfs-root/usr/$file"
+          done
+          sha256sum ./*.deb ./*.AppImage > SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r9view-${{ steps.versions.outputs.label }}-linux-amd64
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+            dist/SHA256SUMS
+          compression-level: 0
+          if-no-files-found: error
