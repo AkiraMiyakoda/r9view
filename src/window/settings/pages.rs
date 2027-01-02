@@ -9,6 +9,7 @@ use egui::DragValue;
 use egui::Ui;
 use r9view::config::Config;
 use r9view::config::MIB;
+use r9view::config::PREFETCH_LIMIT;
 use r9view::config::Sort;
 use r9view::config::Transition;
 use r9view::view::Filter;
@@ -278,22 +279,36 @@ fn navigation(ui: &mut Ui, c: &mut Config) {
 fn advanced(ui: &mut Ui, c: &mut Config) {
     section(ui, tr!("settings-prefetch"));
     group(ui, |ui| {
+        let initial = c.prefetch.for_editor();
+        let mut counts = initial.clone();
         number(
             ui,
             tr!("settings-previous-images"),
-            &mut c.prefetch.previous,
+            &mut counts.previous,
             0,
-            i64::MAX as usize,
+            PREFETCH_LIMIT - counts.next,
             "",
         );
+        // DragValue applies keyboard increments after its initial range check.
+        counts.previous = counts.previous.min(PREFETCH_LIMIT - counts.next);
         number(
             ui,
             tr!("settings-next-images"),
-            &mut c.prefetch.next,
+            &mut counts.next,
             0,
-            i64::MAX as usize,
+            PREFETCH_LIMIT - counts.previous,
             "",
         );
+        counts.next = counts.next.min(PREFETCH_LIMIT - counts.previous);
+        if counts != initial {
+            c.prefetch = counts;
+        }
+
+        static LIMIT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            use r9view::i18n::LOADER;
+            i18n_embed_fl::fl!(LOADER, "settings-prefetch-limit", limit = PREFETCH_LIMIT)
+        });
+        ui.weak(LIMIT.as_str());
     });
     section(ui, tr!("settings-memory-limits"));
     group(ui, |ui| {

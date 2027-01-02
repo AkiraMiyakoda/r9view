@@ -173,6 +173,7 @@ settings-fade = Fade
 settings-slide-and-fade = Slide and fade
 settings-duration = Duration
 settings-prefetch = Prefetch
+settings-prefetch-limit = Up to { $limit } images in total.
 settings-previous-images = Previous images
 settings-next-images = Next images
 settings-memory-limits = Memory limits

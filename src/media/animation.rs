@@ -164,25 +164,6 @@ fn delay(frame: &Frame) -> Duration {
 }
 
 impl Media {
-    // The animation loop cache shares these frames through Arc.
-    pub(crate) fn prefetched_bytes(&self) -> usize {
-        let mut bytes = self.first.as_raw().len();
-        if let Some((playback, animation)) = &self.animation {
-            if let Source::Decode {
-                input: Input::Memory(encoded),
-                ..
-            } = &animation.source
-            {
-                bytes = bytes.saturating_add(encoded.len());
-            }
-
-            if let Some(next) = &playback.next {
-                bytes = bytes.saturating_add(next.pixels.as_raw().len());
-            }
-        }
-        bytes
-    }
-
     pub(crate) fn still(first: RgbaImage) -> Self {
         Self {
             first: Arc::new(first),
@@ -674,7 +655,10 @@ mod tests {
             let moved = dir.path().join("moved");
             std::fs::copy(format!("tests/fixtures/decode/cycle.{ext}"), &path)?;
             let media = crate::load_media(&path)?;
-            assert_eq!(media.prefetched_bytes(), 48 * 32 * 4 * 2);
+            assert_eq!(
+                Replay::new(media.animation.as_ref().unwrap()).bytes(&media.first),
+                48 * 32 * 4 * 2
+            );
             let (_, mut animation) = media.animation.unwrap();
             let Source::Decode {
                 input: Input::File { .. },

@@ -99,13 +99,17 @@ Both [filter settings](rendering.md#raster-filters-and-compositing) accept `"nea
 
 | Key | Default | Accepted values and meaning |
 | --- | --- | --- |
-| `prefetch.previous` | `1` | Number of preceding candidates. Zero disables this direction. |
-| `prefetch.next` | `2` | Number of following candidates. Zero disables this direction. |
+| `prefetch.previous` | `1` | 0–4 preceding candidates. Zero disables this direction. |
+| `prefetch.next` | `2` | 0–4 following candidates. Zero disables this direction. |
 | `memory.image_cache_mib` | `512` | Shared neighbor and history budget. Zero disables both. |
 | `memory.animation_cache_mib` | `512` | Decoded loop budget. Zero forces streaming. |
 | `memory.max_frame_mib` | `512` | Maximum RGBA8 canvas size, at least 1 MiB. |
 | `memory.jxl_decoder_mib` | `1024` | JPEG XL decoder allocation tracker limit, at least 1 MiB. |
 | `memory.max_svg_mib` | `64` | Maximum SVG source size including embedded data, at least 1 MiB. Documents exactly at the limit are accepted. |
+
+The viewer plans at most **four neighbors in total**. It tries the next image first, then the previous one, alternating until the plan is full or neither direction can continue. In Advanced, lowering one count makes room for the other. Set both counts to zero to disable speculative decoding while keeping history. Restart to apply changes.
+
+Larger values from older files are accepted. Each direction can contribute up to four candidates. For example, with both counts at 4 the viewer normally plans two in each direction, but at the first image without wrapping it can plan four ahead. The editor shows the split for an unrestricted folder. Opening the settings window leaves the original values intact. Editing either count saves the displayed pair on Apply or Save.
 
 See [prefetch and history](media.md#prefetch-and-history) for accounting and eviction order.
 

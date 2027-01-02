@@ -3,14 +3,17 @@
 // This software is released under the MIT License.
 // https://opensource.org/licenses/MIT
 
-//! One budget for displayed images and prefetched decoders. Only one
-//! speculative decode runs at a time. Displayed images retain no worker.
-use std::collections::HashSet;
+//! One bounded speculative plan and a shared snapshot budget.
 use std::collections::VecDeque;
 use std::path::Path;
 use std::path::PathBuf;
 
+use r9view::config::PREFETCH_LIMIT;
 use r9view::config::image_cache_limit;
+use r9view::decoder::Decoded;
+use r9view::decoder::Decoder;
+use r9view::decoder::PrefetchJob;
+use r9view::decoder::PrefetchPool;
 use r9view::decoder::RetiredDecoders;
 use r9view::decoder::Snapshot;
 use r9view::view::Direction;
@@ -20,147 +23,176 @@ use super::Source;
 
 // Interleave both directions and stop before circling a directory twice.
 fn targets(folder: &Folder, current: &Path, previous: usize, next: usize) -> Vec<PathBuf> {
-    let mut seen = HashSet::from([current.to_owned()]);
     let mut result = Vec::new();
     let mut sides = [
         (Direction::Next, next, current.to_owned()),
         (Direction::Previous, previous, current.to_owned()),
     ];
-    for _ in 0..previous.max(next).min(folder.len()) {
+    for _ in 0..previous.max(next).min(PREFETCH_LIMIT).min(folder.len()) {
         for (direction, remaining, path) in &mut sides {
             if *remaining == 0 {
                 continue;
             }
-            let Some(candidate) = folder.adjacent(path, *direction).filter(|p| seen.insert(p.clone())) else {
+
+            let Some(candidate) = folder
+                .adjacent(path, *direction)
+                .filter(|p| p != current && !result.contains(p))
+            else {
                 *remaining = 0;
                 continue;
             };
             *path = candidate.clone();
             *remaining -= 1;
             result.push(candidate);
+            if result.len() == PREFETCH_LIMIT {
+                return result;
+            }
         }
 
         if sides.iter().all(|(_, n, _)| *n == 0) {
             break;
         }
     }
+
     result
 }
 
 #[derive(Default)]
 pub(super) struct Prefetch {
+    pool: PrefetchPool,
     targets: Vec<PathBuf>,
-    cursor: usize,
-    active: Option<Source>,
-    cached: Vec<(Source, usize)>,
-    // Most recently displayed first. History owns no parked workers.
-    history: VecDeque<(PathBuf, Snapshot, usize)>,
+    // Indices in the current plan only. Never queue behind a running decode.
+    pending: VecDeque<usize>,
+    active: Option<(u64, PrefetchJob)>,
+    cached: Vec<(PathBuf, Snapshot)>,
+    history: VecDeque<(PathBuf, Snapshot)>,
 }
 
 impl Prefetch {
-    pub fn retire_all(self, retired: &mut RetiredDecoders) {
-        for source in self
-            .active
-            .into_iter()
-            .chain(self.cached.into_iter().map(|(source, _)| source))
-        {
-            retired.retire(source.decoder);
-        }
+    pub fn into_workers(self) -> impl Iterator<Item = std::thread::JoinHandle<()>> {
+        self.pool.into_workers()
     }
 
-    pub fn plan(&mut self, folder: Option<&Folder>, current: &Path, retired: &mut RetiredDecoders) {
+    pub fn plan(&mut self, folder: Option<&Folder>, current: &Path) {
+        self.replan(folder, current, image_cache_limit());
+    }
+
+    fn replan(&mut self, folder: Option<&Folder>, current: &Path, budget: usize) {
         self.history
-            .retain(|(p, _, _)| p != current && p.parent() == current.parent());
-        self.cursor = 0;
+            .retain(|(p, _)| p != current && p.parent() == current.parent());
+        self.pending.clear();
         self.targets.clear();
-        if image_cache_limit() > 0
+        if budget > 0
             && let Some(folder) = folder
         {
             let counts = &r9view::config::get().prefetch;
             self.targets = targets(folder, current, counts.previous, counts.next);
         }
-        if let Some(source) = self.active.take_if(|s| !self.targets.contains(&s.path)) {
-            retired.retire(source.decoder);
+
+        // Dropping the sole receiver also signals cancellation. No joins here.
+        self.active
+            .take_if(|(_, job)| !self.targets.iter().any(|p| p == job.path()));
+        for (i, path) in self.targets.iter().enumerate() {
+            if self.active.as_ref().is_none_or(|(_, job)| job.path() != path) {
+                self.pending.push_back(i);
+            }
         }
 
-        self.trim(retired, image_cache_limit());
+        self.trim(budget);
     }
 
     pub fn remember(&mut self, source: Source, retired: &mut RetiredDecoders) {
-        if let Some(saved) = source.decoder.take_snapshot() {
-            let bytes = saved.bytes();
-            if bytes <= image_cache_limit() {
-                self.history.push_front((source.path, saved, bytes));
-            }
+        if let Some(saved) = source.decoder.take_snapshot()
+            && saved.bytes() <= image_cache_limit()
+        {
+            self.history.push_front((source.path, saved));
         }
+
         retired.retire(source.decoder);
     }
 
-    pub fn take_history(&mut self, path: &Path) -> Option<Snapshot> {
-        let i = self.history.iter().position(|(p, _, _)| p == path)?;
-        Some(self.history.remove(i)?.1)
-    }
-
-    fn trim(&mut self, retired: &mut RetiredDecoders, mut remaining: usize) {
-        // Keep recently displayed neighbors before speculative results, then
-        // spend any remaining budget on older images in recency order.
-        let mut reserve = |bytes| {
-            let Some(left) = remaining.checked_sub(bytes) else {
+    fn trim(&mut self, mut remaining: usize) {
+        let mut reserve = |saved: &Snapshot| {
+            let Some(left) = remaining.checked_sub(saved.bytes()) else {
                 return false;
             };
             remaining = left;
             true
         };
         self.history
-            .retain(|(p, _, bytes)| !self.targets.contains(p) || reserve(*bytes));
-        let priority = |source: &Source| self.targets.iter().position(|path| path == &source.path);
-        self.cached.sort_by_key(|(s, _)| priority(s));
-        for (source, _) in self.cached.extract_if(.., |(s, bytes)| {
-            priority(s).is_none() || self.history.iter().any(|(p, _, _)| *p == s.path) || !reserve(*bytes)
-        }) {
-            retired.retire(source.decoder);
-        }
+            .retain(|(p, saved)| !self.targets.contains(p) || reserve(saved));
+        let priority = |p: &PathBuf| self.targets.iter().position(|path| path == p);
+        self.cached.sort_by_key(|(p, _)| priority(p));
+        self.cached.retain(|(path, saved)| {
+            priority(path).is_some() && !self.history.iter().any(|(p, _)| p == path) && reserve(saved)
+        });
         self.history
-            .retain(|(p, _, bytes)| self.targets.contains(p) || reserve(*bytes));
+            .retain(|(p, saved)| self.targets.contains(p) || reserve(saved));
     }
 
-    pub fn start(&mut self, mut spawn: impl FnMut(PathBuf) -> std::io::Result<Source>) {
+    pub fn start(&mut self, id: u64, notify: impl FnOnce() + Send + 'static) -> bool {
         if self.active.is_some() {
-            return;
+            return false;
         }
 
-        while let Some(path) = self.targets.get(self.cursor) {
-            self.cursor += 1;
-            if self.cached.iter().any(|(s, _)| &s.path == path) || self.history.iter().any(|(p, _, _)| p == path) {
+        while let Some(&index) = self.pending.front() {
+            let path = &self.targets[index];
+            if self.cached.iter().chain(&self.history).any(|(p, _)| p == path) {
+                self.pending.pop_front();
                 continue;
             }
 
-            if let Ok(source) = spawn(path.clone()) {
-                self.active = Some(source);
-                break;
+            match self.pool.submit(path.clone(), notify) {
+                Ok(Some(job)) => {
+                    self.pending.pop_front();
+                    self.active = Some((id, job));
+                    return true;
+                }
+
+                // Keep the candidate in the current plan until a worker wakes us.
+                Ok(None) => return false,
+                Err(e) => {
+                    eprintln!("prefetch: {e}");
+                    self.pending.clear();
+                    return false;
+                }
             }
         }
+
+        false
     }
 
-    pub fn ready(&mut self, id: u64, bytes: usize, retired: &mut RetiredDecoders) {
-        let Some(source) = self.active.take_if(|s| s.id == id) else {
-            // Navigation already took ownership of this decoder.
+    pub fn ready(&mut self, id: u64) {
+        let Some((_, job)) = self.active.take_if(|(active, _)| *active == id) else {
             return;
         };
-        if bytes == 0 {
-            retired.retire(source.decoder);
-            return;
+        let path = job.path().to_owned();
+        if let Some(saved) = job.snapshot() {
+            self.cached.push((path, saved));
+            self.trim(image_cache_limit());
         }
-        self.cached.push((source, bytes));
-        self.trim(retired, image_cache_limit());
     }
 
-    pub fn take(&mut self, path: &Path) -> Option<Source> {
-        if let Some(source) = self.active.take_if(|s| s.path == path) {
-            return Some(source);
+    pub fn display(
+        &mut self, path: &Path, emit: impl Fn(Decoded) -> bool + Send + 'static,
+    ) -> std::io::Result<Decoder> {
+        if let Some((_, job)) = self.active.take_if(|(_, job)| job.path() == path) {
+            return job.activate(emit);
         }
-        let index = self.cached.iter().position(|(s, _)| s.path == path)?;
-        Some(self.cached.swap_remove(index).0)
+
+        let saved = self
+            .cached
+            .iter()
+            .position(|(p, _)| p == path)
+            .map(|i| self.cached.swap_remove(i).1)
+            .or_else(|| {
+                let i = self.history.iter().position(|(p, _)| p == path)?;
+                Some(self.history.remove(i)?.1)
+            });
+        match saved {
+            Some(saved) => Decoder::restore(path.to_owned(), saved, emit),
+            None => Decoder::spawn(path.to_owned(), emit),
+        }
     }
 }
 
@@ -168,9 +200,6 @@ impl Prefetch {
 mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
-
-    use r9view::decoder::Decoded;
-    use r9view::decoder::Decoder;
 
     use super::*;
 
@@ -223,30 +252,19 @@ mod tests {
             },
             &mut retired,
         );
-        cache.plan(Some(&folder), &current, &mut retired);
-        let (ready, sizes) = mpsc::channel();
-        cache.start(|next| {
-            assert_eq!(next, dir.join("position.png"));
-            let ready = ready.clone();
-            let decoder = Decoder::prefetch(next.clone(), move |bytes| ready.send(bytes).is_ok(), |_| true)?;
-            Ok(Source {
-                id: 2,
-                path: next,
-                decoder,
-            })
-        });
-        let cost = sizes.recv_timeout(timeout)?;
-        cache.ready(2, cost, &mut retired);
-        cache.start(|_| panic!("must not prefetch a displayed neighbor"));
+        cache.plan(Some(&folder), &current);
+        complete(&mut cache, 2)?;
+        assert_eq!(cache.cached[0].0, dir.join("position.png"));
+        let cost = cache.cached[0].1.bytes();
+        assert!(!cache.start(3, || panic!("must not prefetch a displayed neighbor")));
         assert_eq!(cache.cached.len(), 1);
-        cache.trim(&mut retired, first.as_raw().len() + cost - 1);
+        cache.trim(first.as_raw().len() + cost - 1);
         assert!(cache.cached.is_empty());
         // History survives moving beyond the prefetch window.
-        cache.plan(Some(&folder), &dir.join("position.png"), &mut retired);
-        let saved = cache.take_history(&path).unwrap();
-        assert_eq!(saved.bytes(), first.as_raw().len());
+        cache.plan(Some(&folder), &dir.join("position.png"));
+        assert_eq!(cache.history[0].1.bytes(), first.as_raw().len());
         let (tx, rx) = mpsc::channel();
-        let decoder = Decoder::restore(path.clone(), saved, move |e| tx.send(e).is_ok())?;
+        let decoder = cache.display(&path, move |e| tx.send(e).is_ok())?;
         let Decoded::Loaded { first: again, .. } = rx.recv_timeout(timeout)? else {
             panic!("missing PNG")
         };
@@ -259,8 +277,19 @@ mod tests {
             },
             &mut retired,
         );
-        cache.trim(&mut retired, first.as_raw().len() - 1);
-        assert!(cache.take_history(&path).is_none());
+        cache.trim(first.as_raw().len() - 1);
+        assert!(cache.history.is_empty());
+        Ok(())
+    }
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn complete(cache: &mut Prefetch, id: u64) -> r9view::Result<()> {
+        let (tx, rx) = mpsc::channel();
+        assert!(cache.start(id, move || tx.send(()).unwrap()));
+        assert!(!cache.start(id + 1, || panic!("already decoding")));
+        rx.recv_timeout(TIMEOUT)?;
+        cache.ready(id);
         Ok(())
     }
 
@@ -269,17 +298,23 @@ mod tests {
         let current = Path::new("tests/fixtures/checker.png");
         let folder = Folder::scan(current)?;
         let mut cache = Prefetch::default();
-        let mut retired = RetiredDecoders::default();
-        cache.plan(Some(&folder), current, &mut retired);
-        cache.start(|path| {
-            let decoder = Decoder::prefetch(path.clone(), |_| true, |_| true)?;
-            Ok(Source { id: 7, path, decoder })
-        });
-        cache.plan(Some(&folder), current, &mut retired);
-        assert!(cache.active.is_some());
-        cache.plan(None, current, &mut retired);
+        cache.replan(Some(&folder), current, 0);
+        assert!(!cache.start(1, || panic!()));
+        assert_eq!(cache.into_workers().count(), 0);
+
+        let mut cache = Prefetch::default();
+        cache.plan(Some(&folder), current);
+        let (tx, rx) = mpsc::channel();
+        assert!(cache.start(7, move || tx.send(()).unwrap()));
+        cache.plan(Some(&folder), current);
+        assert_eq!(cache.active.as_ref().unwrap().0, 7);
+        cache.plan(None, current);
         assert!(cache.active.is_none());
-        cache.ready(7, 42, &mut retired);
+        rx.recv_timeout(TIMEOUT)?;
+        cache.plan(Some(&folder), current);
+        assert!(cache.start(8, || {}));
+        cache.ready(7);
+        assert_eq!(cache.active.as_ref().unwrap().0, 8);
         assert!(cache.cached.is_empty());
         Ok(())
     }
@@ -290,64 +325,134 @@ mod tests {
         let current = dir.join("checker.png");
         let folder = Folder::scan(&current)?;
         let mut cache = Prefetch::default();
-        let mut retired = RetiredDecoders::default();
-        cache.plan(Some(&folder), &current, &mut retired);
+        cache.plan(Some(&folder), &current);
         let next = dir.join("oriented.jpg");
         let previous = dir.join("bounce.gif");
         let last = dir.join("position.png");
         assert_eq!(cache.targets, [next.clone(), previous.clone(), last.clone()]);
-        let (tx, rx) = mpsc::channel();
         let (frames, received) = mpsc::channel();
-        let timeout = Duration::from_secs(5);
         for id in 1..=3 {
-            cache.start(|path| {
-                let tx = tx.clone();
-                let frames = frames.clone();
-                let decoder = Decoder::prefetch(
-                    path.clone(),
-                    move |n| tx.send(n).is_ok(),
-                    move |e| frames.send(e).is_ok(),
-                )?;
-                Ok(Source { id, path, decoder })
-            });
-            cache.start(|_| panic!("already decoding"));
-            let bytes = rx.recv_timeout(timeout)?;
-            assert!(bytes > 0);
-            cache.ready(id, bytes, &mut retired);
+            complete(&mut cache, id)?;
+            assert_eq!(cache.cached.len(), id as usize);
+            assert!(cache.cached.last().unwrap().1.bytes() > 0);
         }
+
         assert!(received.try_recv().is_err());
-        let gif = cache.take(&previous).unwrap();
-        gif.decoder.activate()?;
+        let tx = frames.clone();
+        let gif = cache.display(&previous, move |e| tx.send(e).is_ok())?;
         assert!(matches!(
-            received.recv_timeout(timeout)?,
+            received.recv_timeout(TIMEOUT)?,
             Decoded::Loaded { playback: Some(_), .. }
         ));
-        cache.trim(&mut retired, 320 * 480 * 4);
+        gif.request_next()?;
+        assert!(matches!(received.recv_timeout(TIMEOUT)?, Decoded::Next(Some(_))));
+        cache.trim(320 * 480 * 4);
         assert_eq!(cache.cached.len(), 1);
-        assert_eq!(cache.cached[0].0.path, next);
-        cache.plan(Some(&folder), &next, &mut retired);
+        assert_eq!(cache.cached[0].0, next);
+        cache.plan(Some(&folder), &next);
         assert!(cache.cached.is_empty());
-        cache.plan(Some(&folder), &last, &mut retired);
+        cache.plan(Some(&folder), &last);
         assert_eq!(cache.targets, std::slice::from_ref(&next));
 
-        cache.start(|path| {
-            let tx = tx.clone();
-            let frames = frames.clone();
-            let decoder = Decoder::prefetch(
-                path.clone(),
-                move |n| tx.send(n).is_ok(),
-                move |e| frames.send(e).is_ok(),
-            )?;
-            Ok(Source { id: 4, path, decoder })
-        });
-        let in_flight = cache.take(&next).unwrap();
-        in_flight.decoder.activate()?;
-        cache.ready(4, rx.recv_timeout(timeout)?, &mut retired);
+        let (tx, rx) = mpsc::channel();
+        assert!(cache.start(4, move || tx.send(()).unwrap()));
+        let _in_flight = cache.display(&next, move |e| frames.send(e).is_ok())?;
+        rx.recv_timeout(TIMEOUT)?;
+        cache.ready(4);
         assert!(cache.cached.is_empty());
         assert!(matches!(
-            received.recv_timeout(timeout)?,
+            received.recv_timeout(TIMEOUT)?,
             Decoded::Loaded { playback: None, .. }
         ));
+        assert_eq!(cache.into_workers().count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_retained_job_is_not_cached_or_retried_in_the_same_plan() -> r9view::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("0.png");
+        std::fs::write(&path, [])?;
+        std::fs::write(tmp.path().join("1.png"), b"broken")?;
+        let folder = Folder::scan(&path)?;
+        let mut cache = Prefetch::default();
+        cache.plan(Some(&folder), &path);
+        let (tx, rx) = mpsc::channel();
+        assert!(cache.start(1, move || tx.send(()).unwrap()));
+        cache.plan(Some(&folder), &path);
+        rx.recv_timeout(TIMEOUT)?;
+        cache.ready(1);
+        assert!(cache.cached.is_empty());
+        assert!(!cache.start(2, || panic!()));
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_alternating_plans() -> r9view::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = |n| tmp.path().join(format!("{n}.png"));
+        for n in 1..=9 {
+            std::fs::write(file(n), [])?;
+        }
+
+        let folder = Folder::scan(&file(5))?;
+        let defaults = r9view::config::Prefetch::default();
+        assert_eq!((defaults.previous, defaults.next), (1, 2));
+        for (prev, next, expected) in [
+            (0, 0, vec![]),
+            (0, 4, vec![6, 7, 8, 9]),
+            (4, 0, vec![4, 3, 2, 1]),
+            (1, 2, vec![6, 4, 7]),
+            (1, 3, vec![6, 4, 7, 8]),
+            (2, 2, vec![6, 4, 7, 3]),
+            (4, 4, vec![6, 4, 7, 3]),
+            (usize::MAX, usize::MAX, vec![6, 4, 7, 3]),
+        ] {
+            assert_eq!(
+                targets(&folder, &file(5), prev, next),
+                expected.into_iter().map(file).collect::<Vec<_>>()
+            );
+        }
+
+        assert_eq!(targets(&folder, &file(1), 4, 4), [2, 3, 4, 5].map(file));
+        assert_eq!(targets(&folder, &file(9), 4, 4), [8, 7, 6, 5].map(file));
+        assert_eq!(
+            targets(&folder, &tmp.path().join("5x.bin"), 4, 4),
+            [6, 5, 7, 4].map(file)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn history_is_not_limited_to_four_and_zero_budget_clears_both() -> r9view::Result<()> {
+        let mut cache = Prefetch::default();
+        let mut retired = RetiredDecoders::default();
+        let tmp = tempfile::tempdir()?;
+        for id in 1..=6 {
+            let path = tmp.path().join(format!("{id}.png"));
+            std::fs::copy("tests/fixtures/position.png", &path)?;
+            let (tx, rx) = mpsc::channel();
+            let decoder = cache.display(&path, move |e| tx.send(e).is_ok())?;
+            assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Loaded { .. }));
+            cache.remember(Source { id, path, decoder }, &mut retired);
+        }
+
+        let current = tmp.path().join("0.png");
+        let folder = Folder::scan(&current)?;
+        cache.plan(Some(&folder), &current);
+        assert_eq!(cache.history.len(), 6);
+        assert!(!cache.start(7, || panic!()));
+        cache.trim(cache.history[0].1.bytes() * 3);
+        assert_eq!(
+            cache
+                .history
+                .iter()
+                .map(|(p, _)| p.file_name().unwrap().to_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["6.png", "2.png", "1.png"]
+        );
+        cache.replan(Some(&folder), &current, 0);
+        assert!(cache.history.is_empty() && cache.targets.is_empty());
         Ok(())
     }
 }

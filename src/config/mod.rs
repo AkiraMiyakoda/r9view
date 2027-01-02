@@ -327,6 +327,19 @@ settings! {
     }
 }
 
+/// Maximum number of speculative neighbors, shared by both directions.
+pub const PREFETCH_LIMIT: usize = 4;
+
+impl Prefetch {
+    /// Keep raw file values for external edit detection. The editor shows
+    /// the alternating plan for an unconstrained directory, Next first.
+    pub fn for_editor(&self) -> Self {
+        let next = self.next.min(PREFETCH_LIMIT - self.previous.min(PREFETCH_LIMIT / 2));
+        let previous = self.previous.min(PREFETCH_LIMIT - next);
+        Self { previous, next }
+    }
+}
+
 pub fn image_cache_limit() -> usize {
     get().memory.image_cache_mib * MIB
 }

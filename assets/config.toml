@@ -36,6 +36,7 @@ transition_ms = 250
 skip_errors = true
 
 [prefetch]
+# 0–4 per direction, up to 4 total. Alternate next and previous.
 previous = 1
 next = 2
 

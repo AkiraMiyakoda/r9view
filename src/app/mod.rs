@@ -19,7 +19,6 @@ use r9view::Result;
 use r9view::decoder::Decoded;
 use r9view::decoder::Decoder;
 use r9view::decoder::RetiredDecoders;
-use r9view::decoder::Snapshot;
 use r9view::i18n::LOADER;
 use r9view::view::Direction;
 use winit::application::ApplicationHandler;
@@ -103,7 +102,7 @@ enum Message {
     Image(u64, Decoded),
     Dropped(std::result::Result<(PathBuf, Option<Folder>), String>),
     Scanned(u64, std::io::Result<Folder>),
-    Prefetched(u64, usize),
+    Prefetched(u64),
 }
 
 struct Source {
@@ -113,13 +112,10 @@ struct Source {
 }
 
 impl Source {
-    fn start(path: PathBuf, id: u64, proxy: &EventLoopProxy<Message>, saved: Option<Snapshot>) -> Result<Self> {
+    fn start(path: PathBuf, id: u64, proxy: &EventLoopProxy<Message>) -> Result<Self> {
         let tx = proxy.clone();
         let emit = move |event| tx.send_event(Message::Image(id, event)).is_ok();
-        let decoder = match saved {
-            Some(saved) => Decoder::restore(path.clone(), saved, emit)?,
-            None => Decoder::spawn(path.clone(), emit)?,
-        };
+        let decoder = Decoder::spawn(path.clone(), emit)?;
         Ok(Self { id, path, decoder })
     }
 }
@@ -243,8 +239,7 @@ impl App {
     fn source_changed(&mut self) {
         self.update_navigation();
         let Some(source) = &self.current else { return };
-        self.prefetch
-            .plan(self.folder.as_ref(), &source.path, &mut self.retired);
+        self.prefetch.plan(self.folder.as_ref(), &source.path);
         if self.folder.is_none() {
             self.scan_folder();
         }
@@ -271,20 +266,14 @@ impl App {
     }
 
     fn load(&mut self, path: PathBuf, load: Load) {
-        if matches!(load, Load::Navigate { .. })
-            && let Some(source) = self.prefetch.take(&path)
-        {
-            if source.decoder.activate().is_ok() {
-                self.pending = Some((source, load));
-                return;
-            }
-            self.retired.retire(source.decoder);
-        }
         let id = self.next_id;
         self.next_id += 1;
-        let saved = self.prefetch.take_history(&path);
-        match Source::start(path, id, &self.proxy, saved) {
-            Ok(source) => self.pending = Some((source, load)),
+        let tx = self.proxy.clone();
+        match self
+            .prefetch
+            .display(&path, move |event| tx.send_event(Message::Image(id, event)).is_ok())
+        {
+            Ok(decoder) => self.pending = Some((Source { id, path, decoder }, load)),
             Err(e) => self.open_error(e.to_string()),
         }
     }
@@ -504,9 +493,9 @@ impl ApplicationHandler<Message> for App {
             self.retired.retire(current.decoder);
         }
 
-        std::mem::take(&mut self.prefetch).retire_all(&mut self.retired);
         let workers = std::mem::take(&mut self.retired)
             .into_workers()
+            .chain(std::mem::take(&mut self.prefetch).into_workers())
             .chain(std::mem::take(&mut self.folder_scans).into_workers())
             .chain(self.scan.take());
         finish_reads(workers, Duration::from_millis(500));
@@ -596,8 +585,8 @@ impl ApplicationHandler<Message> for App {
                 }
                 return;
             }
-            Message::Prefetched(id, bytes) => {
-                self.prefetch.ready(id, bytes, &mut self.retired);
+            Message::Prefetched(id) => {
+                self.prefetch.ready(id);
                 return;
             }
             Message::Scanned(id, result) => {
@@ -737,7 +726,7 @@ impl ApplicationHandler<Message> for App {
                         eprintln!("Skipping image: {}: {message}", path.display());
                         let next_id = self.next_id;
                         self.next_id += 1;
-                        match Source::start(next, next_id, &self.proxy, None) {
+                        match Source::start(next, next_id, &self.proxy) {
                             Ok(source) => {
                                 self.replace_source(source);
                                 return;
@@ -870,19 +859,15 @@ impl ApplicationHandler<Message> for App {
         }
 
         if !retiring && !self.busy() {
-            self.prefetch.start(|path| {
-                let id = self.next_id;
+            let id = self.next_id;
+            let tx = self.proxy.clone();
+            if self.prefetch.start(id, move || {
+                let _ = tx.send_event(Message::Prefetched(id));
+            }) {
                 self.next_id += 1;
-                let tx = self.proxy.clone();
-                let ready = tx.clone();
-                let decoder = Decoder::prefetch(
-                    path.clone(),
-                    move |bytes| ready.send_event(Message::Prefetched(id, bytes)).is_ok(),
-                    move |event| tx.send_event(Message::Image(id, event)).is_ok(),
-                )?;
-                Ok(Source { id, path, decoder })
-            });
+            }
         }
+
         if let Some(view) = &mut self.view {
             view.update_cursor(self.backend.drag_cursor());
         }
@@ -932,12 +917,10 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
     let initial = cli.path.map(Folder::resolve).transpose()?;
     let (current, folder, pending) = match initial {
         // Give the user a window to close while waiting for a pipe writer.
-        Some((path, None)) if path.metadata().is_ok_and(|m| m.file_type().is_fifo()) => (
-            None,
-            None,
-            Some((Source::start(path, 0, &proxy, None)?, Load::StartupPipe)),
-        ),
-        Some((path, folder)) => (Some(Source::start(path, 0, &proxy, None)?), folder, None),
+        Some((path, None)) if path.metadata().is_ok_and(|m| m.file_type().is_fifo()) => {
+            (None, None, Some((Source::start(path, 0, &proxy)?, Load::StartupPipe)))
+        }
+        Some((path, folder)) => (Some(Source::start(path, 0, &proxy)?), folder, None),
         None => (None, None, None),
     };
     let mut app = App {
@@ -1031,7 +1014,7 @@ mod tests {
         let mut retired = RetiredDecoders::default();
         let mut target = None;
         let (path, load) = Load::navigate(&folder, &first, Direction::Next).unwrap();
-        let decoder = Decoder::prefetch(path.clone(), |_| true, |_| true)?;
+        let decoder = Decoder::spawn(path.clone(), |_| true)?;
         let mut pending = Some((Source { id: 5, path, decoder }, load));
         for (direction, expected) in [
             (Direction::Next, Some(&third)),
@@ -1048,7 +1031,7 @@ mod tests {
         }
 
         let (path, load) = Load::navigate(&folder, &third, Direction::Next).unwrap();
-        let decoder = Decoder::prefetch(path.clone(), |_| true, |_| true)?;
+        let decoder = Decoder::spawn(path.clone(), |_| true)?;
         pending = Some((Source { id: 6, path, decoder }, load));
         step_navigation(
             &folder,
