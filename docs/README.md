@@ -10,6 +10,7 @@ r9view displays one local image at a time. It can browse a single directory, pla
 | --- | --- |
 | [Viewer and navigation](viewer.md) | What opens at startup? Which inputs are available? How are neighbors chosen and failures handled? |
 | [Media and playback](media.md) | Which bytes and extensions are recognized? How are frames timed, cached and reused? |
+| [AVIF decoder thread-safety audit](avif-thread-safety.md) | Can a live AVIF decoder move between workers? |
 | [Rendering and geometry](rendering.md) | How are zoom, scrolling, transparency, filtering, orientation and SVG sizing calculated? |
 | [Desktop integration and export](desktop.md) | How do copy, drag, reveal and Save As differ? When can an existing file be replaced? |
 | [Settings and persistence](configuration.md) | Which settings take effect now? What are the defaults, accepted values, key names and file locations? |
