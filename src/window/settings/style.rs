@@ -239,12 +239,28 @@ fn brand(ui: &mut Ui, p: &Palette) {
         Color32::WHITE,
     );
     painter.text(
-        header.left_center() + vec2(48., 0.),
+        header.left_center() + vec2(48., -9.),
         Align2::LEFT_CENTER,
         "r9view",
         FontId::new(20., r9view::fonts::bold()),
         p.text,
     );
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let bounds = painter.text(
+        header.left_center() + vec2(48., 11.),
+        Align2::LEFT_CENTER,
+        version,
+        FontId::proportional(13.),
+        p.muted,
+    );
+    let response = ui
+        .interact(bounds.expand(2.), ui.id().with("version"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tr!("settings-copy"));
+    if response.clicked() {
+        ui.ctx().copy_text(version.to_owned());
+    }
+
     ui.add_space(12.);
 }
 
