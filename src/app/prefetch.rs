@@ -12,8 +12,8 @@ use r9view::config::PREFETCH_LIMIT;
 use r9view::config::image_cache_limit;
 use r9view::decoder::Decoded;
 use r9view::decoder::Decoder;
+use r9view::decoder::DecoderPool;
 use r9view::decoder::PrefetchJob;
-use r9view::decoder::PrefetchPool;
 use r9view::decoder::RetiredDecoders;
 use r9view::decoder::Snapshot;
 use r9view::view::Direction;
@@ -59,7 +59,7 @@ fn targets(folder: &Folder, current: &Path, previous: usize, next: usize) -> Vec
 
 #[derive(Default)]
 pub(super) struct Prefetch {
-    pool: PrefetchPool,
+    pool: DecoderPool,
     targets: Vec<PathBuf>,
     // Indices in the current plan only. Never queue behind a running decode.
     pending: VecDeque<usize>,
@@ -69,6 +69,23 @@ pub(super) struct Prefetch {
 }
 
 impl Prefetch {
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let counts = r9view::config::get().prefetch.for_editor();
+        let count = if image_cache_limit() == 0 {
+            0
+        } else {
+            counts.previous + counts.next
+        };
+        Self {
+            pool: DecoderPool::new(count, wake),
+            ..Default::default()
+        }
+    }
+
+    pub fn reap(&mut self) -> bool {
+        self.pool.reap()
+    }
+
     pub fn into_workers(self) -> impl Iterator<Item = std::thread::JoinHandle<()>> {
         self.pool.into_workers()
     }
@@ -126,8 +143,26 @@ impl Prefetch {
         self.cached.retain(|(path, saved)| {
             priority(path).is_some() && !self.history.iter().any(|(p, _)| p == path) && reserve(saved)
         });
-        self.history
-            .retain(|(p, saved)| self.targets.contains(p) || reserve(saved));
+        // Reserve the portable results first. Downgrade the farthest live
+        // streams before evicting any speculative snapshots.
+        for (_, saved) in &mut self.cached {
+            if let Some(left) = remaining.checked_sub(saved.live_bytes()) {
+                remaining = left;
+            } else {
+                saved.release();
+            }
+        }
+
+        self.history.retain(|(p, saved)| {
+            if self.targets.contains(p) {
+                return true;
+            }
+            let Some(left) = remaining.checked_sub(saved.bytes()) else {
+                return false;
+            };
+            remaining = left;
+            true
+        });
     }
 
     pub fn start(&mut self, id: u64, notify: impl FnOnce() + Send + 'static) -> bool {
@@ -177,7 +212,7 @@ impl Prefetch {
         &mut self, path: &Path, emit: impl Fn(Decoded) -> bool + Send + 'static,
     ) -> std::io::Result<Decoder> {
         if let Some((_, job)) = self.active.take_if(|(_, job)| job.path() == path) {
-            return job.activate(emit);
+            return self.pool.promote(job, emit);
         }
 
         let saved = self
@@ -189,10 +224,17 @@ impl Prefetch {
                 let i = self.history.iter().position(|(p, _)| p == path)?;
                 Some(self.history.remove(i)?.1)
             });
-        match saved {
-            Some(saved) => Decoder::restore(path.to_owned(), saved, emit),
-            None => Decoder::spawn(path.to_owned(), emit),
+        // When a display needs the last slot, release the lowest priority
+        // codec first. Its replay snapshot remains usable.
+        if saved.as_ref().is_none_or(|s| s.live_bytes() == 0) && !self.pool.has_idle() {
+            if let Some((_, cold)) = self.cached.iter_mut().rev().find(|(_, s)| s.live_bytes() > 0)
+                && self.pool.full()
+            {
+                cold.release();
+            }
         }
+
+        self.pool.display(path.to_owned(), saved, emit)
     }
 }
 
@@ -364,7 +406,8 @@ mod tests {
             received.recv_timeout(TIMEOUT)?,
             Decoded::Loaded { playback: None, .. }
         ));
-        assert_eq!(cache.into_workers().count(), 1);
+        // The promoted GIF serves playback while a second slot handles the JPEG.
+        assert_eq!(cache.into_workers().count(), 2);
         Ok(())
     }
 

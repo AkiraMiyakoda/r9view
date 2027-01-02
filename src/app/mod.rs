@@ -103,6 +103,7 @@ enum Message {
     Dropped(std::result::Result<(PathBuf, Option<Folder>), String>),
     Scanned(u64, std::io::Result<Folder>),
     Prefetched(u64),
+    DecoderIdle,
 }
 
 struct Source {
@@ -112,10 +113,10 @@ struct Source {
 }
 
 impl Source {
-    fn start(path: PathBuf, id: u64, proxy: &EventLoopProxy<Message>) -> Result<Self> {
+    fn start(pool: &mut Prefetch, path: PathBuf, id: u64, proxy: &EventLoopProxy<Message>) -> Result<Self> {
         let tx = proxy.clone();
         let emit = move |event| tx.send_event(Message::Image(id, event)).is_ok();
-        let decoder = Decoder::spawn(path.clone(), emit)?;
+        let decoder = pool.display(&path, emit)?;
         Ok(Self { id, path, decoder })
     }
 }
@@ -274,6 +275,7 @@ impl App {
             .display(&path, move |event| tx.send_event(Message::Image(id, event)).is_ok())
         {
             Ok(decoder) => self.pending = Some((Source { id, path, decoder }, load)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.navigation_target = Some((path, load)),
             Err(e) => self.open_error(e.to_string()),
         }
     }
@@ -585,6 +587,7 @@ impl ApplicationHandler<Message> for App {
                 }
                 return;
             }
+            Message::DecoderIdle => return,
             Message::Prefetched(id) => {
                 self.prefetch.ready(id);
                 return;
@@ -726,7 +729,7 @@ impl ApplicationHandler<Message> for App {
                         eprintln!("Skipping image: {}: {message}", path.display());
                         let next_id = self.next_id;
                         self.next_id += 1;
-                        match Source::start(next, next_id, &self.proxy) {
+                        match Source::start(&mut self.prefetch, next, next_id, &self.proxy) {
                             Ok(source) => {
                                 self.replace_source(source);
                                 return;
@@ -851,7 +854,7 @@ impl ApplicationHandler<Message> for App {
             }
         }
 
-        let retiring = self.retired.reap();
+        let retiring = self.retired.reap() | self.prefetch.reap();
         if self.retired.can_navigate()
             && let Some((path, load)) = self.navigation_target.take()
         {
@@ -873,7 +876,7 @@ impl ApplicationHandler<Message> for App {
         }
         let popup = self.view.as_ref().is_some_and(View::has_popup);
         let mut flow = self.view.as_ref().map_or(ControlFlow::Wait, View::control_flow);
-        let interval = if self.navigation_target.is_some() {
+        let interval = if self.navigation_target.is_some() && retiring {
             Some(Duration::from_millis(5))
         } else if popup {
             Some(Duration::from_millis(16))
@@ -914,13 +917,19 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
     if let Some(desktop) = &desktop {
         desktop.watch_settings();
     }
+    let wake = proxy.clone();
+    let mut prefetch = Prefetch::new(move || {
+        let _ = wake.send_event(Message::DecoderIdle);
+    });
     let initial = cli.path.map(Folder::resolve).transpose()?;
     let (current, folder, pending) = match initial {
         // Give the user a window to close while waiting for a pipe writer.
-        Some((path, None)) if path.metadata().is_ok_and(|m| m.file_type().is_fifo()) => {
-            (None, None, Some((Source::start(path, 0, &proxy)?, Load::StartupPipe)))
-        }
-        Some((path, folder)) => (Some(Source::start(path, 0, &proxy)?), folder, None),
+        Some((path, None)) if path.metadata().is_ok_and(|m| m.file_type().is_fifo()) => (
+            None,
+            None,
+            Some((Source::start(&mut prefetch, path, 0, &proxy)?, Load::StartupPipe)),
+        ),
+        Some((path, folder)) => (Some(Source::start(&mut prefetch, path, 0, &proxy)?), folder, None),
         None => (None, None, None),
     };
     let mut app = App {
@@ -930,7 +939,7 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
         proxy,
         current,
         next_id: 1,
-        prefetch: Prefetch::default(),
+        prefetch,
         folder_scans: FolderScans::default(),
         queued_navigation: None,
         navigation_target: None,
