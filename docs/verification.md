@@ -34,6 +34,10 @@ The ignored tests require a wgpu adapter, Japanese font support, a private D-Bus
 LIBHEIF_PLUGIN_PATH="$(mktemp -d)" dbus-run-session -- cargo +1.92.0 test --locked -- --ignored
 ```
 
+### Display failure injection
+
+Run `cargo test --locked --lib panic_`. The submitting test attaches a one-shot fault to the next display. Bounded channels verify a single terminal event, retained pixels, recovery at a new SVG size and reuse of the same worker. Cases include snapshot restore, stale input, parked and in-flight promotion, unselected speculation, cancellation and a panicking callback. The process panic hook remains installed, so injected panics can appear in logs.
+
 ## Offscreen rendering
 
 The [GPU verifier](../src/bin/verify-gpu.rs) renders into textures and reads the pixels back. It writes diagnostic images under `results/`, replacing previous captures of the same name. Create this directory before running the verifier.

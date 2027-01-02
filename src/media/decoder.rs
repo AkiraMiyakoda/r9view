@@ -300,6 +300,8 @@ struct Display {
     export: Arc<OnceLock<formats::Svg>>,
     stop: Cancel,
     _completion: mpsc::Sender<()>,
+    #[cfg(test)]
+    fault: std::cell::Cell<Option<Fault>>,
 }
 
 impl Decoder {
@@ -353,29 +355,103 @@ impl Decoder {
             export: decoder.document.clone(),
             stop: decoder.cancel.clone(),
             _completion: done,
+            #[cfg(test)]
+            fault: std::cell::Cell::new(FAULT.take()),
         };
         (decoder, display)
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    Open,
+    Restore,
+    Promote,
+    Next,
+    Replay,
+    FirstSvg,
+    Redraw,
+    Cancelled,
+}
+
+#[cfg(test)]
+thread_local! {
+    // Move a one-shot probe from the submitting test to its next display.
+    static FAULT:std::cell::Cell<Option<Fault>>=const{std::cell::Cell::new(None)};
+}
+
 impl Display {
+    #[cfg(test)]
+    fn inject(&self, point: Fault) {
+        if point == Fault::Open && self.fault.get() == Some(Fault::Cancelled) {
+            self.stop.stop();
+            panic!("cancelled decode");
+        }
+
+        if self.fault.get() == Some(point) {
+            self.fault.take();
+            panic!("injected decoder panic");
+        }
+    }
+
     fn run(self, initial: Initial) {
         self.present(initial, None);
     }
 
-    fn present(self, initial: Initial, mut live: Option<Media>) {
+    fn panic_message(&self) -> String {
+        format!("{}: decoder panicked", self.path.display())
+    }
+
+    fn present(self, initial: Initial, live: Option<Media>) {
+        // Keep the endpoints outside the unwind boundary. Disarm before
+        // invoking user code so a panicking callback never calls itself.
+        type FailureEvent = fn(String) -> Decoded;
+        let mut failure: Option<FailureEvent> = Some(Decoded::Failed);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.decode(initial, live, |event| {
+                if self.stop.stopped() {
+                    return false;
+                }
+
+                let next: Option<FailureEvent> = match &event {
+                    Decoded::SvgReady(_) => Some(Decoded::Failed),
+                    Decoded::Loaded { playback: Some(_), .. } | Decoded::Next(_) => Some(Decoded::PlaybackFailed),
+                    _ => None,
+                };
+                failure = None;
+                let sent = (self.emit)(event);
+                if sent {
+                    failure = next;
+                }
+
+                sent
+            });
+        }));
+        if result.is_err()
+            && !self.stop.stopped()
+            && let Some(event) = failure
+        {
+            (self.emit)(event(self.panic_message()));
+        }
+    }
+
+    fn decode(&self, initial: Initial, mut live: Option<Media>, mut emit: impl FnMut(Decoded) -> bool) {
         let Self {
             path,
-            emit,
             requests,
             shared,
             export,
             stop,
-            _completion,
+            ..
         } = self;
-        let emit = |event| !stop.stopped() && emit(event);
         if stop.stopped() {
             return;
+        }
+
+        #[cfg(test)]
+        if live.is_some() || matches!(initial, Initial::Promoted(_)) {
+            self.inject(Fault::Promote);
         }
 
         let saved = match initial {
@@ -384,7 +460,7 @@ impl Display {
             Initial::Promoted(outcome) => match outcome {
                 Ok(saved) => saved,
                 Err(pool::Failure::Decode { stamp: failed, message }) => {
-                    if !stop.stopped() && stamp(&path) == Some(failed) {
+                    if !stop.stopped() && stamp(path) == Some(failed) {
                         emit(Decoded::Failed(format!("{}: {message}", path.display())));
                         return;
                     }
@@ -403,12 +479,16 @@ impl Display {
         }
 
         let mut rendered = None;
-        let before = stamp(&path);
+        let before = stamp(path);
         let loaded = saved
             .filter(|saved| Some(saved.stamp) == before)
             .and_then(|saved| match live.take() {
                 Some(media) => Some((Prepared::Raster(media), saved.info)),
-                None => saved.restore(&path, &stop, &mut rendered),
+                None => {
+                    #[cfg(test)]
+                    self.inject(Fault::Restore);
+                    saved.restore(path, stop, &mut rendered)
+                }
             })
             .map(|data| {
                 let _ = writeln!(std::io::stdout(), "[display] reuse snapshot {path:?}");
@@ -416,7 +496,11 @@ impl Display {
             });
         // Release any stale codec before reopening the path.
         drop(live);
-        let (prepared, info) = match loaded.unwrap_or_else(|| read(&path, "display", &stop)) {
+        let (prepared, info) = match loaded.unwrap_or_else(|| {
+            #[cfg(test)]
+            self.inject(Fault::Open);
+            read(path, "display", stop)
+        }) {
             Ok(data) => data,
             Err(e) => {
                 emit(Decoded::Failed(format!("{}: {e}", path.display())));
@@ -440,8 +524,10 @@ impl Display {
                     return;
                 }
 
+                #[cfg(test)]
+                self.inject(Fault::FirstSvg);
                 let pixels = rendered.filter(|p| p.dimensions() == size).map_or_else(
-                    || timed(&stop, &path, "display", "render-svg", || svg.render(size)).map(Arc::new),
+                    || timed(stop, path, "display", "render-svg", || svg.render(size)).map(Arc::new),
                     Ok,
                 );
                 match pixels {
@@ -488,13 +574,22 @@ impl Display {
             while let Ok(Request::Svg(size)) = requests.recv()
                 && !stop.stopped()
             {
-                let frame = svg.render(size).map(Arc::new).map_err(|e| e.to_string());
-                if let Ok(pixels) = &frame
-                    && let Some(saved) = shared.lock().unwrap().as_mut()
-                    && let Cached::Svg { rendered, .. } = &mut saved.image
-                {
-                    *rendered = Some(pixels.clone());
-                }
+                // The tree is immutable. Each request owns a fresh pixmap,
+                // so an unwind can discard this attempt and keep the tree.
+                let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    #[cfg(test)]
+                    self.inject(Fault::Redraw);
+                    let pixels = Arc::new(svg.render(size).map_err(|e| e.to_string())?);
+                    if let Ok(mut snapshot) = shared.lock()
+                        && let Some(saved) = snapshot.as_mut()
+                        && let Cached::Svg { rendered, .. } = &mut saved.image
+                    {
+                        *rendered = Some(pixels.clone());
+                    }
+
+                    Ok(pixels)
+                }))
+                .unwrap_or_else(|_| Err(self.panic_message()));
 
                 if !emit(Decoded::SvgFrame(frame)) {
                     break;
@@ -510,8 +605,16 @@ impl Display {
         {
             let cached = animation.is_cached();
             let frame = match request {
-                Request::Next => animation.read_next(),
-                Request::Replay => animation.replay().map(Some),
+                Request::Next => {
+                    #[cfg(test)]
+                    self.inject(Fault::Next);
+                    animation.read_next()
+                }
+                Request::Replay => {
+                    #[cfg(test)]
+                    self.inject(Fault::Replay);
+                    animation.replay().map(Some)
+                }
                 _ => break,
             };
             if !cached
@@ -605,6 +708,170 @@ mod tests {
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    pub(super) const GIF: &str = "tests/fixtures/decode/cycle.gif";
+    const SVG: &str = "tests/fixtures/formats/embedded.svg";
+
+    pub(super) fn events() -> (impl Fn(Decoded) -> bool + Send + 'static, mpsc::Receiver<Decoded>) {
+        let (tx, rx) = mpsc::channel();
+        (move |e| tx.send(e).is_ok(), rx)
+    }
+
+    pub(super) fn failure(rx: mpsc::Receiver<Decoded>, path: &str, playback: bool) -> crate::Result<()> {
+        let message = match rx.recv_timeout(TIMEOUT)? {
+            Decoded::Failed(s) if !playback => s,
+            Decoded::PlaybackFailed(s) if playback => s,
+            _ => panic!("unexpected event"),
+        };
+        assert!(message.contains(path) && message.contains("panic"));
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn panic_loading_and_restoring_releases_the_same_worker() -> crate::Result<()> {
+        let (wake, idle) = mpsc::channel();
+        let mut pool = DecoderPool::new(1, move || {
+            let _ = wake.send(thread::current().id());
+        });
+        let path = "tests/fixtures/oriented.jpg";
+        let (emit, rx) = events();
+        FAULT.set(Some(Fault::Open));
+        let _failed = pool.display(path.into(), None, emit)?;
+        failure(rx, path, false)?;
+        let owner = idle.recv_timeout(TIMEOUT)?;
+        let (tx, done) = mpsc::channel();
+        let display = pool.display(path.into(), None, move |e| tx.send((thread::current().id(), e)).is_ok())?;
+        let (worker, Decoded::Loaded { .. }) = done.recv_timeout(TIMEOUT)? else {
+            panic!()
+        };
+        assert_eq!(worker, owner);
+        let saved = display.take_snapshot().unwrap();
+        idle.recv_timeout(TIMEOUT)?;
+        let (emit, rx) = events();
+        FAULT.set(Some(Fault::Restore));
+        let _restore = pool.display(path.into(), Some(saved), emit)?;
+        failure(rx, path, false)?;
+        assert_eq!(owner, idle.recv_timeout(TIMEOUT)?);
+        Ok(())
+    }
+
+    #[test]
+    fn panic_reloading_invalid_snapshot_is_a_load_failure() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("changed.gif");
+        std::fs::copy(GIF, &path)?;
+        let (emit, rx) = events();
+        let original = Decoder::spawn(path.clone(), emit)?;
+        assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Loaded { .. }));
+        let saved = original.take_snapshot().unwrap();
+        drop(original);
+        std::fs::write(&path, b"replaced")?;
+        let (emit, rx) = events();
+        FAULT.set(Some(Fault::Open));
+        let _decoder = Decoder::restore(path.clone(), saved, emit)?;
+        failure(rx, path.to_str().unwrap(), false)
+    }
+
+    #[test]
+    fn panic_playback_ends_after_one_failure() -> crate::Result<()> {
+        for point in [Fault::Next, Fault::Replay] {
+            let (emit, rx) = events();
+            FAULT.set(Some(point));
+            let decoder = Decoder::spawn(GIF.into(), emit)?;
+            let Decoded::Loaded {
+                first,
+                playback: Some(_),
+                ..
+            } = rx.recv_timeout(TIMEOUT)?
+            else {
+                panic!()
+            };
+            if point == Fault::Next {
+                decoder.request_next()?;
+            } else {
+                decoder.request_replay()?;
+            }
+
+            failure(rx, GIF, true)?;
+
+            // The event sink drops before the request receiver. Completion drops last.
+            assert!(matches!(
+                decoder.completion.recv_timeout(TIMEOUT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
+            assert!(decoder.request_next().is_err());
+            let Cached::Raster { first: saved, .. } = decoder.take_snapshot().unwrap().image else {
+                panic!()
+            };
+            assert!(Arc::ptr_eq(&saved, &first));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn panic_svg_distinguishes_first_render_and_recovers_on_resize() -> crate::Result<()> {
+        for point in [Fault::FirstSvg, Fault::Redraw] {
+            let (emit, rx) = events();
+            FAULT.set(Some(point));
+            let decoder = Decoder::spawn(SVG.into(), emit)?;
+            assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::SvgReady(_)));
+            decoder.request_svg((120, 90))?;
+            if point == Fault::FirstSvg {
+                failure(rx, SVG, false)?;
+                continue;
+            }
+
+            let Decoded::Loaded { first, .. } = rx.recv_timeout(TIMEOUT)? else {
+                panic!()
+            };
+            decoder.request_svg((80, 60))?;
+            let Decoded::SvgFrame(Err(message)) = rx.recv_timeout(TIMEOUT)? else {
+                panic!()
+            };
+            assert!(message.contains(SVG) && message.contains("panic"));
+            let Cached::Svg {
+                rendered: Some(saved), ..
+            } = decoder.take_snapshot().unwrap().image
+            else {
+                panic!()
+            };
+            assert!(Arc::ptr_eq(&saved, &first));
+            decoder.request_svg((160, 120))?;
+            let Decoded::SvgFrame(Ok(next)) = rx.recv_timeout(TIMEOUT)? else {
+                panic!()
+            };
+            assert_eq!(next.dimensions(), (160, 120));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn panic_after_cancel_or_in_callback_is_silent() -> crate::Result<()> {
+        let (emit, rx) = events();
+        FAULT.set(Some(Fault::Cancelled));
+        let _decoder = Decoder::spawn(GIF.into(), emit)?;
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        let (tx, rx) = mpsc::channel();
+        let _decoder = Decoder::spawn(GIF.into(), move |_| {
+            tx.send(()).unwrap();
+            panic!("event sink stopped");
+        })?;
+        rx.recv_timeout(TIMEOUT)?;
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn fifo_shutdown_before_and_during_input() -> crate::Result<()> {

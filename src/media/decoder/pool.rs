@@ -621,6 +621,60 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(5);
 
     #[test]
+    fn panic_during_live_and_in_flight_promotion_reports_display_failure() -> crate::Result<()> {
+        use super::super::FAULT;
+        use super::super::Fault;
+        use super::super::tests::GIF;
+        use super::super::tests::events;
+        use super::super::tests::failure;
+
+        let mut pool = DecoderPool::default();
+        let job = completed(&mut pool, GIF)?;
+        let saved = job.snapshot().unwrap();
+        assert!(saved.live_bytes() > 0);
+        let (emit, rx) = events();
+        FAULT.set(Some(Fault::Promote));
+        let _retained = pool.display(GIF.into(), Some(saved), emit)?;
+        failure(rx, GIF, false)?;
+
+        let (job, release, finished) = blocked(&mut pool);
+        let (emit, rx) = events();
+        FAULT.set(Some(Fault::Promote));
+        let _in_flight = pool.promote(job, emit)?;
+        release.send(())?;
+        finished.recv_timeout(TIMEOUT)?;
+        failure(rx, "blocked", false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn panic_speculating_only_surfaces_when_selected() -> crate::Result<()> {
+        let mut pool = DecoderPool::default();
+        for selected in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let job = pool
+                .dispatch(
+                    "bad".into(),
+                    Cancel::default(),
+                    Box::new(|_| panic!("codec")),
+                    move || tx.send(()).unwrap(),
+                )?
+                .unwrap();
+            rx.recv_timeout(TIMEOUT)?;
+            if selected {
+                let Decoded::Failed(message) = promote(job)? else {
+                    panic!()
+                };
+                assert!(message.contains("prefetch decoder panicked"));
+            } else {
+                assert!(job.snapshot().is_none());
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn retained_streams_advance_on_their_original_worker() -> crate::Result<()> {
         use crate::media::animation::trace;
         for ext in ["gif", "apng", "webp", "avifs", "jxl"] {

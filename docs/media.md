@@ -96,6 +96,12 @@ An unspecified or zero delay becomes **100 ms**. Positive fractional delays reta
 
 Internally, zero plays means infinite and a positive count includes the current pass. APNG and JPEG XL provide play counts. WebP uses its decoded loop count. GIF with a positive repeat count and AVIF with a finite repetition count add one initial play. AVIF treats unknown or infinite repetition as unlimited.
 
+## Display panic recovery
+
+The display endpoint keeps the path, cancellation token and event sink outside the Rust unwind boundary on the owning thread. Through the first successful Loaded notification, including SvgReady, restoration and promotion, a decoder panic produces Failed. A panic advancing or replaying an animation sends PlaybackFailed once and retires that stream. The view stops playback and retains its last uploaded frame. Cancelled jobs suppress the failure. A panic in the notification callback disarms further delivery to that callback.
+
+Each subsequent SVG request renders the immutable tree into a fresh pixmap. An unwind sends SvgFrame with an error, clears the outstanding size in the view and preserves the previous pixels. The failed size stays suppressed until the target changes. A closed request channel leaves no outstanding redraw. Worker-level recovery still releases the slot and wakes the scheduler. Speculative failures remain silent until selected. This covers unwinding Rust panics only. Process aborts and native crashes remain fatal.
+
 ## Decode cancellation
 
 Each display decoder and speculative job has its own one-way stop flag. Retiring a display worker sets the flag and closes its request channel. The event loop collects finished workers without blocking on running ones. At process exit the viewer drops the plan, cancels outstanding jobs and closes the pool mailboxes to wake idle workers. Display decoders, prefetch workers and directory scans share one 500 ms deadline. The viewer detaches any read workers still blocked at that point. Saving has no such deadline. This deadline applies only to read workers. Library decoder shutdown continues to join its worker. Cancellation suppresses further image and error notifications. Source IDs protect against notifications already in transit.
