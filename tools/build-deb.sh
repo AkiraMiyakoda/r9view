@@ -9,7 +9,7 @@ trap 'rm -rf "$work"' EXIT
 app=$work/package
 . ./tools/stage-package.sh
 
-version=$(cargo pkgid --locked | sed 's/.*[@#]//')-1~local1
+version=$(cargo pkgid --locked | sed 's/.*[@#]//')-1~local2
 doc=$app/usr/share/doc/r9view
 mv "$app/usr/share/licenses" "$doc/licenses"
 install -m644 LICENSE.md "$doc/copyright"

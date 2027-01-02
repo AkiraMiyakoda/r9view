@@ -147,7 +147,7 @@ tools/build-heif.sh "$PWD/target/heif"
 tools/build-deb.sh
 ```
 
-Install the resulting file with `sudo apt install ./target/r9view_0.2.0-1~local1_amd64.deb`,
+Install the resulting file with `sudo apt install ./target/r9view_0.2.0-1~local2_amd64.deb`,
 substituting the filename printed by the script. The package installs
 `/usr/bin/r9view`, a desktop launcher and a private HEVC plugin.
 APT normally installs the recommended `libde265-0` decoder. If you skip
