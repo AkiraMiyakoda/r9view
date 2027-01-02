@@ -51,7 +51,7 @@ pub enum Decoded {
     Failed(String),
 }
 
-// Keep the event-loop proxy inside the worker until shutdown joins it.
+// The worker owns its event-loop proxy and never borrows the window.
 pub struct Decoder {
     cancel: Cancel,
     document: Arc<OnceLock<formats::Svg>>,
@@ -83,6 +83,12 @@ impl RetiredDecoders {
         !self.0.is_empty()
     }
 
+    /// Transfer cancelled threads to the viewer's shared exit deadline.
+    /// Normal library shutdown still joins every worker.
+    pub fn into_workers(self) -> impl Iterator<Item = thread::JoinHandle<()>> {
+        self.0.into_iter().filter_map(|mut decoder| decoder.worker.take())
+    }
+
     pub fn shutdown(&mut self) {
         self.0.clear();
     }
@@ -105,7 +111,7 @@ impl Snapshot {
         } else {
             let animation = match self.replay {
                 Some(replay) => Some(replay.restart(&self.first, || {
-                    let file = std::fs::File::open(path).ok()?;
+                    let file = super::input::open_input(path).ok()?;
                     let meta = file.metadata().ok()?;
                     if Stamp::from_metadata(&meta)? != self.stamp {
                         return None;
@@ -425,6 +431,72 @@ mod tests {
     use super::*;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn fifo_shutdown_before_and_during_input() -> crate::Result<()> {
+        use rustix::fs::CWD;
+        use rustix::fs::Mode;
+        use rustix::fs::mkfifoat;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("image");
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR)?;
+        for partial in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let mut decoder = Decoder::spawn(path.clone(), move |event| tx.send(event).is_ok())?;
+            // Observe the open reader without connecting a writer or waking poll.
+            let deadline = Instant::now() + TIMEOUT;
+            while !std::fs::read_dir("/proc/self/fd")?
+                .flatten()
+                .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == path))
+            {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(1));
+            }
+
+            let mut writer = None;
+            if partial {
+                let mut pipe = std::fs::File::options().write(true).open(&path)?;
+                pipe.write_all(b"GIF89a")?;
+                writer = Some(pipe);
+            }
+
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(60)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            let join = thread::spawn(move || decoder.shutdown());
+            assert!(matches!(
+                rx.recv_timeout(TIMEOUT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
+            join.join().unwrap();
+            drop(writer);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn fifo_decodes_after_writer_closes() -> crate::Result<()> {
+        use rustix::fs::CWD;
+        use rustix::fs::Mode;
+        use rustix::fs::mkfifoat;
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("image");
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR)?;
+        let (tx, rx) = mpsc::channel();
+        let decoder = Decoder::spawn(path.clone(), move |event| tx.send(event).is_ok())?;
+        let writer = thread::spawn(move || std::fs::write(path, include_bytes!("../../tests/fixtures/bounce.gif")));
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT)?,
+            Decoded::Loaded { playback: Some(_), .. }
+        ));
+        writer.join().unwrap()?;
+        drop(decoder);
+        Ok(())
+    }
 
     #[test]
     fn activation_reloads_changed_file() -> crate::Result<()> {

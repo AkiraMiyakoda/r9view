@@ -11,6 +11,8 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::{self};
 use std::os::unix::fs::FileExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -20,6 +22,15 @@ use i18n_embed_fl::fl;
 
 use super::animation::Bytes;
 use crate::i18n::LOADER;
+
+// Set O_NONBLOCK at open time, before we can inspect the descriptor. A path
+// can become a FIFO even between a history stamp check and reopening it.
+pub(crate) fn open_input(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)
+}
 
 /// A one-way stop signal. It publishes no other state.
 #[derive(Clone, Default)]

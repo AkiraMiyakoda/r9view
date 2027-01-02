@@ -8,6 +8,7 @@ mod cli;
 mod folder;
 mod prefetch;
 
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -43,6 +44,7 @@ use crate::window::View;
 use crate::window::{self};
 
 enum Load {
+    StartupPipe,
     File,
     Folder(Folder),
     Navigate { direction: Direction, remaining: usize },
@@ -64,7 +66,7 @@ impl Load {
     fn retry(&mut self, path: &Path, current: Option<&Folder>) -> Option<PathBuf> {
         match self {
             Self::Folder(folder) if folder.skip_errors() => folder.step(path, Direction::Next, false),
-            Self::File | Self::Folder(_) => None,
+            Self::StartupPipe | Self::File | Self::Folder(_) => None,
             Self::Navigate { direction, remaining } => {
                 *remaining = remaining.checked_sub(1)?;
                 current?.adjacent(path, *direction)
@@ -119,6 +121,32 @@ impl Source {
             None => Decoder::spawn(path.clone(), emit)?,
         };
         Ok(Self { id, path, decoder })
+    }
+}
+
+// Only for process exit. A filesystem call can outlive cancellation. Give
+// all read-only workers one shared grace period, regardless of their count.
+fn finish_reads(workers: impl Iterator<Item = std::thread::JoinHandle<()>>, timeout: Duration) {
+    let mut workers: Vec<_> = workers.collect();
+    let deadline = Instant::now() + timeout;
+    while !workers.is_empty() {
+        for worker in workers.extract_if(.., |worker| worker.is_finished()) {
+            if worker.join().is_err() {
+                eprintln!("shutdown: image or folder worker panicked");
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if workers.is_empty() {
+            break;
+        }
+
+        if remaining.is_zero() {
+            eprintln!("shutdown: detaching {} unfinished read workers", workers.len());
+            break;
+        }
+
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
     }
 }
 
@@ -450,6 +478,11 @@ impl ApplicationHandler<Message> for App {
         if self.current.is_none() && self.view.is_none() {
             let result = View::window(events, self.backend.as_ref()).and_then(View::empty);
             self.install_view(events, result);
+            if matches!(self.pending, Some((_, Load::StartupPipe)))
+                && let Some(view) = &mut self.view
+            {
+                view.set_navigation(None, Some(fl!(LOADER, "status-loading")), Default::default());
+            }
         }
     }
 
@@ -463,8 +496,6 @@ impl ApplicationHandler<Message> for App {
         }
         self.backend.shutdown();
         self.initial_window = None;
-        self.finish_scan();
-        self.folder_scans.shutdown();
         if let Some((pending, _)) = self.pending.take() {
             self.retired.retire(pending.decoder);
         }
@@ -473,9 +504,12 @@ impl ApplicationHandler<Message> for App {
             self.retired.retire(current.decoder);
         }
 
-        self.prefetch = Prefetch::default();
-        self.retired.shutdown();
-        eprintln!("shutdown: decoder stopped");
+        std::mem::take(&mut self.prefetch).retire_all(&mut self.retired);
+        let workers = std::mem::take(&mut self.retired)
+            .into_workers()
+            .chain(std::mem::take(&mut self.folder_scans).into_workers())
+            .chain(self.scan.take());
+        finish_reads(workers, Duration::from_millis(500));
         if let Some(view) = self.view.take() {
             view.shutdown();
         }
@@ -611,7 +645,7 @@ impl ApplicationHandler<Message> for App {
                     playback,
                 } => {
                     let direction = match load {
-                        Load::File | Load::Folder(_) => None,
+                        Load::StartupPipe | Load::File | Load::Folder(_) => None,
                         Load::Navigate { direction, .. } => Some(direction),
                     };
                     view.replace(first, svg_size, info, playback, direction)
@@ -622,7 +656,7 @@ impl ApplicationHandler<Message> for App {
             match result {
                 Ok(()) => {
                     match load {
-                        Load::File => self.folder = None,
+                        Load::StartupPipe | Load::File => self.folder = None,
                         Load::Folder(folder) => self.folder = Some(folder),
                         Load::Navigate { .. } => {}
                     }
@@ -631,6 +665,12 @@ impl ApplicationHandler<Message> for App {
                 }
                 Err(e) => {
                     self.retired.retire(pending.decoder);
+                    if matches!(load, Load::StartupPipe) {
+                        self.error = Some(e);
+                        events.exit();
+                        return;
+                    }
+
                     if let Some(path) = load.retry(&pending.path, self.folder.as_ref())
                         && !(matches!(load, Load::Navigate { .. })
                             && self.current.as_ref().is_some_and(|s| s.path == path))
@@ -890,9 +930,15 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
         desktop.watch_settings();
     }
     let initial = cli.path.map(Folder::resolve).transpose()?;
-    let (current, folder) = match initial {
-        Some((path, folder)) => (Some(Source::start(path, 0, &proxy, None)?), folder),
-        None => (None, None),
+    let (current, folder, pending) = match initial {
+        // Give the user a window to close while waiting for a pipe writer.
+        Some((path, None)) if path.metadata().is_ok_and(|m| m.file_type().is_fifo()) => (
+            None,
+            None,
+            Some((Source::start(path, 0, &proxy, None)?, Load::StartupPipe)),
+        ),
+        Some((path, folder)) => (Some(Source::start(path, 0, &proxy, None)?), folder, None),
+        None => (None, None, None),
     };
     let mut app = App {
         theme: None,
@@ -906,7 +952,7 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
         queued_navigation: None,
         navigation_target: None,
         retired: RetiredDecoders::default(),
-        pending: None,
+        pending,
         folder,
         scan: None,
         choosing: false,
@@ -930,6 +976,22 @@ mod tests {
     use r9view::view::ViewMode;
 
     use super::*;
+
+    #[test]
+    fn exit_does_not_wait_indefinitely_for_stalled_reads() -> Result<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            if rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                let _ = done.send(());
+            }
+        });
+
+        finish_reads(std::iter::once(worker), Duration::from_millis(10));
+        tx.send(())?;
+        finished.recv_timeout(Duration::from_secs(5))?;
+        Ok(())
+    }
 
     #[test]
     fn dropped_folder_uses_its_own_list_until_success() -> Result<()> {

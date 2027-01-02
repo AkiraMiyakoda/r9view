@@ -11,6 +11,7 @@ mod instance;
 mod save;
 
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -108,11 +109,17 @@ impl Portal {
 
 async fn reveal(window: Arc<Window>, path: std::path::PathBuf) -> Result<(), String> {
     // OpenDirectory takes the file itself so the file manager can select it.
-    let (file, parent) =
-        tokio::task::spawn_blocking(move || std::fs::File::open(path).map(|file| (file, identifier(window))))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
+    let (file, parent) = tokio::task::spawn_blocking(move || {
+        // Revealing a FIFO must not wait for another writer.
+        std::fs::File::options()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(path)
+            .map(|file| (file, identifier(window)))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
     match OpenDirectoryRequest::default()
         .identifier(parent)
         .send(&file)
