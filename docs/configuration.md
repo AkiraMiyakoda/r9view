@@ -42,7 +42,7 @@ The draft starts from the last saved settings. Switching pages retains the draft
 | --- | --- | --- |
 | Preferences | `$XDG_CONFIG_HOME/r9view/config.toml` | `~/.config/r9view/config.toml` |
 | Shortcuts | `$XDG_CONFIG_HOME/r9view/keymap.toml` | `~/.config/r9view/keymap.toml` |
-| Viewer geometry | `$XDG_STATE_HOME/r9view/window.toml` | `~/.local/state/r9view/window.toml` |
+| Viewer geometry and Open dialog folder | `$XDG_STATE_HOME/r9view/window.toml` | `~/.local/state/r9view/window.toml` |
 
 An XDG directory must be absolute. An empty, missing or relative value falls back to an absolute home directory. With no usable base directory the viewer uses defaults for that data and cannot persist it there.
 
@@ -188,10 +188,11 @@ width = 800.0
 height = 624.0
 monitor = "DP-1"
 maximized = false
+open_directory = "/home/alex/Pictures"
 ```
 
 The default normal client size is 800 × 624 logical pixels with the status bar enabled and 800 × 600 without it. Width and height must be supplied together and each be between 1 and 65,535. An unusable state file falls back to defaults. The viewer limits restored size to available monitor bounds when known. It can request centering on a matching monitor under X11. Exact coordinates are not stored.
 
-A zero-sized window does not overwrite the last normal dimensions. Maximization records the flag while preserving the normal size. Shutdown writes only enabled fields and a known monitor name. If all three restoration options are disabled the viewer skips writing the state file.
+A zero-sized window does not overwrite the last normal dimensions. Maximization records the flag while preserving the normal size. Shutdown saves enabled geometry fields and the last Open dialog directory independently. Only the parent directory is stored, as an absolute UTF-8 path. Cancelling the dialog, opening files outside it, and using Save As leave this entry unchanged.
 
 **Implementation references** · [Schema](../src/config/mod.rs) · [Persistence](../src/config/file.rs) · [Keymap](../src/config/keymap.rs) · [Settings window](../src/window/settings/mod.rs) · [Shortcut capture](../src/window/settings/keys.rs) · [Window state](../src/window/state.rs)

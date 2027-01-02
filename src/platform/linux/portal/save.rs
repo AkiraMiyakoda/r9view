@@ -81,7 +81,7 @@ async fn dialog(
 
 pub(super) async fn run(window: Arc<Window>, source: PathBuf, image: Image) -> Result<Option<PathBuf>, String> {
     let default = image.default_format;
-    let directory = chooser::directory(Some(&source)).ok_or("missing directory")?;
+    let directory = chooser::directory(Some(&source), None).ok_or("missing directory")?;
     let (source, suggested) = spawn_blocking(move || suggest(&source, &directory, default).map(|path| (source, path)))
         .await
         .map_err(|e| e.to_string())?

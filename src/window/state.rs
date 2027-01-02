@@ -3,7 +3,7 @@
 // This software is released under the MIT License.
 // https://opensource.org/licenses/MIT
 
-//! Persist the normal client size in logical pixels and the output name.
+//! Persist window geometry and the last Open dialog directory.
 use std::fs;
 use std::io::Write;
 use std::io::{self};
@@ -25,6 +25,7 @@ use super::Conditions;
 pub(super) struct State {
     size: LogicalSize<f64>,
     monitor: Option<String>,
+    pub(super) open_directory: Option<PathBuf>,
     pub(super) maximized: bool,
 }
 
@@ -53,6 +54,7 @@ impl Default for State {
                 },
             ),
             monitor: None,
+            open_directory: None,
             maximized: false,
         }
     }
@@ -88,6 +90,11 @@ impl State {
                 Self::default().size
             },
             monitor,
+            open_directory: doc
+                .get("open_directory")
+                .and_then(|item| item.as_str())
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute()),
             maximized,
         })
     }
@@ -111,6 +118,10 @@ impl State {
             && let Some(name) = &self.monitor
         {
             doc["monitor"] = value(name.as_str());
+        }
+
+        if let Some(directory) = self.open_directory.as_deref().and_then(Path::to_str) {
+            doc["open_directory"] = value(directory);
         }
         doc
     }
@@ -174,7 +185,11 @@ impl State {
 
     pub(super) fn save(&self) {
         let options = &r9view::config::get().window;
-        if !options.remember_size && !options.remember_monitor && !options.remember_maximized {
+        if self.open_directory.is_none()
+            && !options.remember_size
+            && !options.remember_monitor
+            && !options.remember_maximized
+        {
             return;
         }
 
@@ -195,6 +210,7 @@ mod tests {
         let state = State {
             size: LogicalSize::new(980., 720.),
             monitor: Some("DP-2".into()),
+            open_directory: Some("/tmp/写真 1".into()),
             maximized: true,
         };
         let all = state.document().to_string();
@@ -207,8 +223,10 @@ mod tests {
             let loaded = State::parse_with(&all, &options).unwrap();
             assert_eq!(loaded.size == state.size, options.remember_size);
             assert_eq!(loaded.monitor.is_some(), options.remember_monitor);
+            assert_eq!(loaded.open_directory, state.open_directory);
             assert_eq!(loaded.maximized, options.remember_maximized);
             let doc = state.document_with(&options);
+            assert_eq!(doc["open_directory"].as_str(), Some("/tmp/写真 1"));
             assert_eq!(doc.contains_key("width"), options.remember_size);
             assert_eq!(doc.contains_key("monitor"), options.remember_monitor);
             assert_eq!(doc.contains_key("maximized"), options.remember_maximized);
@@ -241,6 +259,7 @@ mod tests {
         let state = State {
             size: LogicalSize::new(960.5, 720.),
             monitor: Some("DP-2".into()),
+            open_directory: Some("/tmp/写真 1".into()),
             maximized: true,
         };
         State::default().write(&file)?;
@@ -259,6 +278,15 @@ mod tests {
                 ..State::default()
             };
             assert_eq!(State::parse(&state.document().to_string()), Some(state));
+        }
+    }
+
+    #[test]
+    fn invalid_directory_does_not_discard_geometry() {
+        for entry in ["", "open_directory = 1", "open_directory = 'relative'"] {
+            let state = State::parse(&format!("width=980\nheight=720\n{entry}")).unwrap();
+            assert_eq!(state.size, LogicalSize::new(980., 720.));
+            assert!(state.open_directory.is_none());
         }
     }
 
