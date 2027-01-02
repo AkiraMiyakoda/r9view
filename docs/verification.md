@@ -36,7 +36,7 @@ LIBHEIF_PLUGIN_PATH="$(mktemp -d)" dbus-run-session -- cargo +1.92.0 test --lock
 
 ### Directory scan scheduling
 
-Run `cargo test --locked --bin r9view app::folder::`. [Channel-driven tests](../src/app/folder/concurrent.rs) hold two reads, replace the pending target 100 times and resolve a directory drop independently. A thread-local destructor holds the last stage of exit so an early result cannot free a slot. Other cases cover duplicate submissions, enumeration checkpoints, stale and failed opens, save coalescing, one-shot navigation, active and cancelled panics, deferred launch failure and shutdown. The [save test](../src/app/folder.rs) also holds a completed result across two saves.
+Run `cargo test --locked --bin r9view app::folder::`. [Channel-driven tests](../src/app/folder/concurrent.rs) compare thread IDs across serial reads, cancellation, errors and job-local panic recovery. They start with zero threads, require one worker until cancellation stalls, hold two reads through 100 replacements and independently resolve a directory drop. Only the last waiting request can start. A gated notification verifies reuse even while the previous callback returns. Spawn and mailbox failures, source changes with real candidate decodes, queued navigation, enumeration checkpoints and shutdown with idle and active workers run without a Desktop runtime. The [save regression](../src/app/folder.rs) holds a posted result across two saves. On exit, disconnect both mailboxes and include both handles in the shared 500 ms read deadline.
 
 ### Display failure injection
 

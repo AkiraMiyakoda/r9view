@@ -13,9 +13,9 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc;
 
 use i18n_embed_fl::fl;
 use r9view::config::Navigation;
@@ -39,9 +39,6 @@ struct Request {
 struct Scan {
     id: u64,
     stop: Arc<AtomicBool>,
-    // Shutdown and the completion task race to take the handle exactly once.
-    // Never hold this lock during a join.
-    handle: Arc<Mutex<Option<Handle>>>,
 }
 
 impl Scan {
@@ -50,36 +47,89 @@ impl Scan {
     }
 }
 
+struct Job {
+    request: Request,
+    stop: Arc<AtomicBool>,
+}
+
+impl Job {
+    fn run(self) {
+        let Request { id, read, report } = self.request;
+        if self.stop.load(Relaxed) {
+            report(id, None);
+            return;
+        }
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&self.stop)))
+            .unwrap_or_else(|_| Err(io::Error::other("folder scan panicked")));
+        report(id, (!self.stop.load(Relaxed)).then_some(result));
+    }
+}
+
+struct Worker {
+    sender: Option<mpsc::SyncSender<Job>>,
+    handle: Handle,
+    running: Option<Scan>,
+}
+
+impl Worker {
+    fn spawn() -> io::Result<Self> {
+        let (sender, jobs) = mpsc::sync_channel::<Job>(1);
+        let handle = std::thread::Builder::new().name("folder-scan".into()).spawn(move || {
+            while let Ok(job) = jobs.recv() {
+                // A broken event sink cannot be called a second time.
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())).is_err() {
+                    eprintln!("folder scan notification panicked");
+                }
+            }
+        })?;
+        Ok(Self {
+            sender: Some(sender),
+            handle,
+            running: None,
+        })
+    }
+
+    fn assign(&mut self, request: Request) -> io::Result<()> {
+        let id = request.id;
+        let stop = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            request,
+            stop: stop.clone(),
+        };
+        if self.sender.as_ref().is_none_or(|sender| sender.try_send(job).is_err()) {
+            // Quarantine the mailbox but count its thread through exit.
+            self.sender = None;
+            return Err(io::Error::other("folder worker unavailable"));
+        }
+
+        self.running = Some(Scan { id, stop });
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FolderScans {
-    running: Vec<Scan>,
+    workers: Vec<Worker>,
     waiting: Option<Request>,
-    runtime: Option<tokio::runtime::Handle>,
     #[cfg(test)]
     fail_next: bool,
 }
 
 impl FolderScans {
-    pub fn new(runtime: Option<tokio::runtime::Handle>) -> Self {
-        Self {
-            runtime,
-            ..Default::default()
-        }
+    fn running(&self) -> impl Iterator<Item = &Scan> {
+        self.workers.iter().filter_map(|worker| worker.running.as_ref())
     }
 
     pub fn pending(&self, id: u64) -> bool {
         self.waiting.as_ref().is_some_and(|req| req.id == id)
-            || self
-                .running
-                .iter()
-                .any(|scan| scan.id == id && !scan.stop.load(Relaxed))
+            || self.running().any(|scan| scan.id == id && !scan.stop.load(Relaxed))
     }
 
-    // Cancellation retires the plan immediately. Running entries still
-    // occupy capacity until their post-join notification is handled.
+    // A cancelled job still owns its slot until the event loop consumes its completion.
     pub fn cancel(&mut self) {
         self.waiting = None;
-        for scan in &self.running {
+        for scan in self.running() {
             scan.cancel();
         }
     }
@@ -101,7 +151,7 @@ impl FolderScans {
         }
 
         self.cancel();
-        if self.running.len() == LIMIT || self.running.iter().any(|scan| scan.id == request.id) {
+        if self.running().count() >= LIMIT || self.running().any(|scan| scan.id == request.id) {
             self.waiting = Some(request);
             return Ok(());
         }
@@ -110,60 +160,54 @@ impl FolderScans {
     }
 
     fn launch(&mut self, request: Request) -> io::Result<()> {
+        // The mailbox bridges the interval between reporting and recv.
+        // Only the event loop can mark a worker idle or assign its next job.
+        self.workers
+            .retain(|worker| worker.sender.is_some() || !worker.handle.is_finished());
+        if let Some(worker) = self
+            .workers
+            .iter_mut()
+            .find(|w| w.running.is_none() && w.sender.is_some())
+        {
+            return worker.assign(request);
+        }
+
+        if self.workers.len() >= LIMIT {
+            return Err(io::Error::other("folder workers unavailable"));
+        }
+
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next) {
             return Err(io::Error::other("injected spawn failure"));
         }
 
-        let runtime = self
-            .runtime
-            .as_ref()
-            .ok_or_else(|| io::Error::other("desktop runtime unavailable"))?;
-        let Request { id, read, report } = request;
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let worker = std::thread::Builder::new().name("folder-scan".into()).spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&flag)))
-                .unwrap_or_else(|_| Err(io::Error::other("folder scan panicked")));
-            let _ = tx.send((!flag.load(Relaxed)).then_some(result));
-        })?;
-        let handle = Arc::new(Mutex::new(Some(worker)));
-        self.running.push(Scan {
-            id,
-            stop: stop.clone(),
-            handle: handle.clone(),
-        });
-        // Suspend this task on the existing desktop runtime until the read
-        // returns. Join the thread tail off the UI before advertising capacity.
-        runtime.spawn(async move {
-            let outcome = rx
-                .await
-                .unwrap_or_else(|_| Some(Err(io::Error::other("folder scan stopped"))));
-            let Some(worker) = handle.lock().unwrap().take() else {
-                return;
-            };
-            let result = match worker.join() {
-                Ok(()) => outcome,
-                Err(_) => Some(Err(io::Error::other("folder scan panicked"))),
-            };
-            report(id, result.filter(|_| !stop.load(Relaxed)));
-        });
+        let mut worker = Worker::spawn()?;
+        worker.assign(request)?;
+        self.workers.push(worker);
         Ok(())
     }
 
     pub fn invalidate(&mut self, id: u64) {
         // The following start queues one replacement behind this generation.
         // A waiting read has not touched the directory yet.
-        if let Some(scan) = self.running.iter().find(|scan| scan.id == id) {
+        if let Some(scan) = self.running().find(|scan| scan.id == id) {
             scan.cancel();
         }
     }
 
     pub fn finish(&mut self, id: u64, result: Option<Outcome>) -> Option<(u64, Outcome)> {
-        let index = self.running.iter().position(|scan| scan.id == id)?;
-        let old = self.running.swap_remove(index);
-        if let Some(next) = self.waiting.take_if(|req| !self.running.iter().any(|s| s.id == req.id)) {
+        // There is exactly one report per assignment. A save queues its
+        // successor behind this ID until we have consumed the old report.
+        let old = self
+            .workers
+            .iter_mut()
+            .find_map(|worker| worker.running.take_if(|job| job.id == id))?;
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|req| !self.running().any(|s| s.id == req.id))
+        {
+            let next = self.waiting.take().unwrap();
             let target = next.id;
             if let Err(error) = self.launch(next) {
                 return Some((target, Err(error)));
@@ -175,9 +219,18 @@ impl FolderScans {
 
     pub fn into_workers(mut self) -> impl Iterator<Item = Handle> {
         self.cancel();
-        self.running
+        // Disconnect every mailbox before the exit deadline starts.
+        std::mem::take(&mut self.workers)
             .into_iter()
-            .filter_map(|scan| scan.handle.lock().unwrap().take())
+            .map(|worker| worker.handle)
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+}
+
+impl Drop for FolderScans {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -405,20 +458,12 @@ mod tests {
 
     pub(super) const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-    pub(super) fn test_runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .unwrap()
-    }
-
     #[test]
     fn saves_before_scan_delivery_require_one_fresh_snapshot() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         let current = dir.path().join("a.png");
         fs::File::create(&current)?;
-        let runtime = test_runtime();
-        let mut scans = FolderScans::new(Some(runtime.handle().clone()));
+        let mut scans = FolderScans::default();
         let (tx, rx) = std::sync::mpsc::channel();
         let start = |scans: &mut FolderScans| {
             let tx = tx.clone();

@@ -60,11 +60,13 @@ Descending order reverses the whole comparison. Natural sorting puts `photo2.jpg
 
 ### Background scans
 
-The viewer starts one directory read on demand. Committing a replacement cancels the old read and discards its waiting request, even when the new source already has a directory snapshot. A failed open keeps the displayed source and its scan. A second slot lets a new read proceed while an obsolete call drains. Both slots count until their threads have been joined. At capacity the viewer keeps only the most recent request, without starting a waiting thread. Every completion, including an obsolete result or a caught Rust panic, frees capacity before the viewer checks which result to display.
+The viewer creates its first directory worker on the first background request. The fixed pool keeps at most two threads. An idle worker sleeps on its own standard-library channel and handles the next scan. A second thread starts only when cancellation is still draining and no idle slot is available. Both workers remain available for reuse until shutdown, independent of Desktop initialization and Tokio.
+
+Committing a replacement cancels the old read and clears the waiting request, including when the replacement supplies a directory snapshot. A failed candidate keeps the original source and its scan. While both workers are occupied, the event loop keeps only the latest waiting request. Each assignment has a fresh stop flag. A Rust unwind during a read becomes a scan error for the current source. Cancelled results stay silent. The event loop frees the slot and reconsiders the waiting request before applying any result. A same-source refresh waits for the earlier completion, so each source has at most one assigned read at a time.
 
 Cancellation is cooperative. The scan checks between directory entries, around metadata reads, before and after sorting, while indexing and before delivery. An operating system call blocked on storage and a sort already in progress run until control returns. Repeated saves invalidate a running result once, even after publication. A queued read picks up changes when it starts. Only the current source can refresh the neighbor plan or consume the queued navigation direction.
 
-One independent drop resolver can run alongside both background scans. At exit the viewer discards the waiting request, signals all running scans and shares one 500 ms deadline across directory reads, display decoders and prefetch. Saving retains its own shutdown policy.
+One independent drop resolver can run alongside both directory workers. At exit the viewer discards the waiting request, cancels assigned jobs and closes both mailboxes. Idle workers wake on disconnection. Busy workers exit after returning from their reads. All directory handles, including idle threads, share the same 500 ms deadline with display and prefetch. Reads still blocked at the deadline are detached. Saving has its own shutdown policy.
 
 ## Pointer and keyboard behavior
 

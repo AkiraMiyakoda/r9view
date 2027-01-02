@@ -47,10 +47,6 @@ impl Portal {
         })
     }
 
-    pub(crate) fn handle(&self) -> tokio::runtime::Handle {
-        self.runtime.handle().clone()
-    }
-
     pub(crate) fn watch_settings(&self) {
         let runtime = &self.runtime;
         let emit = &self.emit;
