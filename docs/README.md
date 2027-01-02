@@ -1,6 +1,6 @@
 # r9view detailed specification
 
-This specification describes **r9view 0.3.0** on Linux. It tracks the behavior of the viewer, its files and its desktop integrations since the [initial baseline](https://github.com/AkiraMiyakoda/r9view/tree/e9fe34c2db79e2a6c1fd2a6f9675a834ac9d48e4). The [project README](../README.md) covers building, installing and trying the application.
+This specification describes **r9view 0.4.0** on Linux. It tracks the behavior of the viewer, its files and its desktop integrations since the [initial baseline](https://github.com/AkiraMiyakoda/r9view/tree/e9fe34c2db79e2a6c1fd2a6f9675a834ac9d48e4). The [project README](../README.md) covers building, installing and trying the application.
 
 r9view displays one local image at a time. It can browse a single directory, play animations, inspect individual pixels and export rotated or flipped images. It keeps the original file unchanged until the user explicitly confirms an overwrite. Each invocation has its own viewer and can open one settings window.
 
