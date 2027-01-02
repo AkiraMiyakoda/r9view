@@ -133,6 +133,27 @@ Install `libde265-0` for HEVC images. If FUSE is unavailable, use
 For public distribution, also supply the corresponding library sources
 and rebuild materials for the statically linked components.
 
+### Build a local Debian package (amd64)
+
+Build on Ubuntu 22.04 to target Debian 12 and Ubuntu 22.04 or later.
+Use the same base dependencies and private codec builds as for the
+AppImage. The Debian builder requires `dpkg-dev` and does not need
+`squashfs-tools` or the AppImage runtime.
+
+```sh
+sudo apt install dpkg-dev cmake curl meson ninja-build nasm libde265-dev python3
+tools/build-avif.sh "$PWD/target/avif"
+tools/build-heif.sh "$PWD/target/heif"
+tools/build-deb.sh
+```
+
+Install the resulting file with `sudo apt install ./target/r9view_0.2.0-1~local1_amd64.deb`,
+substituting the filename printed by the script. The package installs
+`/usr/bin/r9view`, a desktop launcher and a private HEVC plugin.
+APT normally installs the recommended `libde265-0` decoder. If you skip
+recommendations, install it separately for HEVC images. Use a working
+Vulkan driver and desktop portal backend for your system.
+
 ### Install for your user account
 
 To put the executable in Cargo's bin directory and add a desktop launcher, run:
