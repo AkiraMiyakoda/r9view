@@ -211,6 +211,7 @@ impl PrefetchJob {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+    use std::time::Instant;
 
     use super::*;
     use crate::decoder::RetiredDecoders;
@@ -545,6 +546,17 @@ mod tests {
             rx.recv_timeout(TIMEOUT),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+
+        // The event sender can drop before the promoted job during early exit.
+        let deadline = Instant::now() + TIMEOUT;
+        while retired.reap() {
+            assert!(
+                Instant::now() < deadline,
+                "display decoder did not terminate after cancellation"
+            );
+            thread::yield_now();
+        }
+
         assert!(pool.workers[0].cancel.stopped());
         let (other, release2, done2) = blocked(&mut pool);
         let handles = pool.into_workers().collect::<Vec<_>>();
