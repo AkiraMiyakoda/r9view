@@ -1,4 +1,4 @@
-"""Collect notices from the resolved Linux crate sources for the AppImage."""
+"""Collect notices from the resolved Linux crate sources for local packages."""
 
 import json
 from pathlib import Path
