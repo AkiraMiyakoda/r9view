@@ -14,6 +14,7 @@ dpkg --validate-version "$version"
 doc=$app/usr/share/doc/r9view
 mv "$app/usr/share/licenses" "$doc/licenses"
 install -m644 LICENSE.md "$doc/copyright"
+printf "\nThird-party notices and licenses are in /usr/share/doc/r9view/licenses/.\n" >> "$doc/copyright"
 gzip -n -9 "$doc/README.md"
 mkdir -p "$app/DEBIAN" "$work/debian"
 printf 'Source: r9view\n' > "$work/debian/control"

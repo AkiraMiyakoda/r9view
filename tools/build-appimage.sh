@@ -8,6 +8,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 app=$work/AppDir
 . ./tools/stage-package.sh
+cp -R licenses/appimage "$licenses/appimage"
 ln -s usr/share/applications/r9view.desktop "$app/r9view.desktop"
 ln -s usr/share/icons/hicolor/scalable/apps/r9view.svg "$app/r9view.svg"
 ln -s r9view.svg "$app/.DirIcon"

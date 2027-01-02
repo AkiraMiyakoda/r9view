@@ -13,6 +13,8 @@ sha256sum -c - <<'SUMS'
 cbe212b02faf8c6eed5b6d55ef8a6e363aaab83f15112e960701a9c3df813686  dav1d.tar.gz
 0a545e953cc049bf5bcf4ee467306a2f113a75110edf59e61248873101cd26c1  libavif.tar.gz
 SUMS
+install -Dm644 dav1d.tar.gz "$prefix/src/dav1d.tar.gz"
+install -Dm644 libavif.tar.gz "$prefix/src/libavif.tar.gz"
 tar xf dav1d.tar.gz
 tar xf libavif.tar.gz
 

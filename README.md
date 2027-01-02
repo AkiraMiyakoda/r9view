@@ -114,7 +114,7 @@ Open [Build](https://github.com/AkiraMiyakoda/r9view/actions/workflows/build.yml
 in GitHub Actions and select **Run workflow** to build a branch or tag.
 The workflow also runs on pull requests to main, pushes to main and tags
 starting with `v`. Each successful run provides a Linux amd64 artifact
-containing a Debian package, an AppImage and `SHA256SUMS`.
+containing a Debian package, an AppImage, a matching source archive and `SHA256SUMS`.
 
 Extract the archive and run these commands in the extracted directory.
 
@@ -299,3 +299,7 @@ See [Translating r9view](TRANSLATING.md) to add another language.
 ## License
 
 r9view is available under the [MIT License](LICENSE.md). The bundled [Tabler Icons](assets/tabler-icons/LICENSE) also use the MIT License. The [sample photograph](assets/screenshots/SOURCE.md) is available under CC0 1.0.
+
+Both Linux packages use static libheif (LGPLv3). The AppImage runtime
+also uses libfuse (LGPLv2.1). See [third-party notices and rebuild
+instructions](THIRD_PARTY.md) for the license texts and source layout.

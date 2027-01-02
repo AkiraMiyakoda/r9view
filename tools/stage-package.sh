@@ -17,6 +17,8 @@ install -Dm644 assets/icon.svg "$app/usr/share/icons/hicolor/scalable/apps/r9vie
 install -Dm644 assets/r9view.desktop "$app/usr/share/applications/r9view.desktop"
 licenses=$app/usr/share/licenses
 install -Dm644 LICENSE.md "$licenses/r9view/LICENSE.md"
+install -Dm644 THIRD_PARTY.md "$licenses/THIRD_PARTY.md"
+install -Dm644 assets/tabler-icons/LICENSE "$licenses/tabler-icons/LICENSE"
 install -Dm644 README.md "$app/usr/share/doc/r9view/README.md"
 cp -R "$avif/share/licenses/." "$heif/share/licenses/." "$licenses/"
 install -Dm644 /usr/share/doc/libjpeg-turbo8-dev/copyright "$licenses/libjpeg-turbo/copyright"
