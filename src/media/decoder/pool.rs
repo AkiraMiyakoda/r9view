@@ -64,9 +64,12 @@ impl Worker {
 }
 
 /// A single speculative lane with one spare for overlapping cancellation.
+/// Dropping the pool or calling `into_workers` invalidates all unconsumed jobs,
+/// including completed results from earlier uses of the same worker.
 #[derive(Default)]
 pub struct PrefetchPool {
     workers: Vec<Worker>,
+    shutdown: Cancel,
 }
 
 impl PrefetchPool {
@@ -122,7 +125,12 @@ impl PrefetchPool {
             return Err(std::io::Error::other("prefetch worker unavailable"));
         }
 
-        Ok(Some(PrefetchJob { path, cancel, receiver }))
+        Ok(Some(PrefetchJob {
+            path,
+            cancel,
+            shutdown: self.shutdown.clone(),
+            receiver,
+        }))
     }
 
     /// Close mailboxes before handing all handles to the common exit deadline.
@@ -132,6 +140,7 @@ impl PrefetchPool {
     }
 
     fn stop(&self) {
+        self.shutdown.stop();
         for worker in &self.workers {
             worker.cancel.stop();
         }
@@ -144,10 +153,13 @@ impl Drop for PrefetchPool {
     }
 }
 
-/// The only consumer of a speculative result. Dropping it cancels the job.
+/// The only consumer of a speculative result. Dropping it cancels just this job.
+/// The final cancellation check after receipt commits the handoff to the
+/// snapshot caller or display decoder. Later pool shutdown cannot revoke it.
 pub struct PrefetchJob {
     path: PathBuf,
     cancel: Cancel,
+    shutdown: Cancel,
     receiver: mpsc::Receiver<Outcome>,
 }
 
@@ -158,17 +170,18 @@ impl Drop for PrefetchJob {
 }
 
 impl PrefetchJob {
+    fn cancelled(&self) -> bool {
+        self.cancel.stopped() || self.shutdown.stopped()
+    }
+
     pub fn path(&self) -> &std::path::Path {
         &self.path
     }
 
     /// Consume a notified result without ever waiting on the event loop.
     pub fn snapshot(self) -> Option<Snapshot> {
-        if self.cancel.stopped() {
-            return None;
-        }
-
-        self.receiver.try_recv().ok()?.ok()?
+        let saved = self.receiver.try_recv().ok()?.ok()?;
+        saved.filter(|_| !self.cancelled())
     }
 
     /// Transfer the sole receiver to a display worker, including when the
@@ -181,12 +194,12 @@ impl PrefetchJob {
     // retire it even if the codec on the pool thread is stuck in a syscall.
     pub(super) fn wait(self, stop: &Cancel) -> Outcome {
         loop {
-            if stop.stopped() || self.cancel.stopped() {
+            if stop.stopped() || self.cancelled() {
                 return Err(Failure::Cancelled);
             }
 
             match self.receiver.recv_timeout(std::time::Duration::from_millis(5)) {
-                Ok(_) if self.cancel.stopped() => return Err(Failure::Cancelled),
+                _ if stop.stopped() || self.cancelled() => return Err(Failure::Cancelled),
                 Ok(result) => return result,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => return Err(Failure::Worker("prefetch worker stopped")),
@@ -288,6 +301,117 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
         Ok(())
+    }
+
+    fn completed(pool: &mut PrefetchPool, path: &str) -> crate::Result<PrefetchJob> {
+        let (tx, rx) = mpsc::channel();
+        let job = pool.submit(path.into(), move || tx.send(()).unwrap())?.unwrap();
+        rx.recv_timeout(TIMEOUT)?;
+        Ok(job)
+    }
+
+    fn silent(job: PrefetchJob) -> crate::Result<()> {
+        let (tx, rx) = mpsc::channel();
+        let _display = job.activate(move |e| tx.send(e).is_ok())?;
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        Ok(())
+    }
+
+    const PNG: &str = "tests/fixtures/checker.png";
+    const JPEG: &str = "tests/fixtures/oriented.jpg";
+
+    #[test]
+    fn pool_drop_invalidates_all_completed_snapshots() -> crate::Result<()> {
+        let mut pool = PrefetchPool::default();
+        let a = completed(&mut pool, PNG)?;
+        let b = completed(&mut pool, JPEG)?;
+        assert_eq!(pool.workers.len(), 1);
+        drop(pool);
+        assert!(a.snapshot().is_none());
+        assert!(b.snapshot().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pool_drop_invalidates_all_completed_failures() -> crate::Result<()> {
+        let mut pool = PrefetchPool::default();
+        let a = completed(&mut pool, "Cargo.toml")?;
+        let b = completed(&mut pool, "Cargo.lock")?;
+        drop(pool);
+        silent(a)?;
+        silent(b)
+    }
+
+    #[test]
+    fn pool_shutdown_invalidates_results_after_worker_reuse() -> crate::Result<()> {
+        let mut pool = PrefetchPool::default();
+        let a = completed(&mut pool, PNG)?;
+        let b = completed(&mut pool, "Cargo.toml")?;
+        let c = completed(&mut pool, JPEG)?;
+        assert_eq!(pool.workers.len(), 1);
+        for handle in pool.into_workers() {
+            handle.join().unwrap();
+        }
+
+        silent(a)?;
+        silent(b)?;
+        assert!(c.snapshot().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn individual_cancellation_does_not_stop_pool() -> crate::Result<()> {
+        let mut pool = PrefetchPool::default();
+        let a = completed(&mut pool, PNG)?;
+        drop(completed(&mut pool, JPEG)?);
+        let b = completed(&mut pool, JPEG)?;
+        let mut other = PrefetchPool::default();
+        drop(completed(&mut other, PNG)?);
+        drop(other);
+        assert!(a.snapshot().is_some());
+        assert!(b.snapshot().is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn consumed_snapshot_survives_pool_shutdown() -> crate::Result<()> {
+        let mut pool = PrefetchPool::default();
+        let saved = completed(&mut pool, PNG)?.snapshot().unwrap();
+        let super::super::Cached::Raster { first, .. } = &saved.image else {
+            panic!()
+        };
+        let expected = first.clone();
+        drop(pool);
+        let (tx, rx) = mpsc::channel();
+        let _display = Decoder::restore(PNG.into(), saved, move |e| tx.send(e).is_ok())?;
+        let Decoded::Loaded { first, .. } = rx.recv_timeout(TIMEOUT)? else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(&expected, &first));
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_interrupts_promoted_wait_with_both_workers_busy() -> crate::Result<()> {
+        let mut pool = PrefetchPool::default();
+        let prior = completed(&mut pool, JPEG)?;
+        let (first, release, _) = blocked(&mut pool);
+        drop(first);
+        let (second, release2, _) = blocked(&mut pool);
+        let (tx, rx) = mpsc::channel();
+        let _display = second.activate(move |e| tx.send(e).is_ok())?;
+        assert_eq!(pool.workers.len(), MAX_WORKERS);
+        drop(pool);
+        assert!(matches!(
+            rx.recv_timeout(TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        release.send(())?;
+        release2.send(())?;
+        silent(prior)
     }
 
     fn blocked(pool: &mut PrefetchPool) -> (PrefetchJob, mpsc::Sender<()>, mpsc::Receiver<()>) {
