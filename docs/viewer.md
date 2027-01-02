@@ -13,7 +13,9 @@ r9view --version
 
 The command accepts at most one file or directory. Use `--` before a path beginning with a dash. The desktop launcher uses `r9view %f`. The default backend selection prefers native Wayland when available and otherwise uses X11. The two explicit backend flags are mutually exclusive. X11 can run through XWayland.
 
-By default each launch opens an independent window. With `window.single_instance = true`, the first participating viewer owns `io.github.AkiraMiyakoda.r9view` on the D-Bus session bus. Later launches request activation and optionally send a file or directory to that viewer. Focus depends on the desktop. During loading, file selection or saving, only the latest pending path is retained. An activation without a path leaves it intact. A failed replacement leaves the current image visible.
+After upgrading from 0.4.0 or 0.4.1, close any older viewer windows and restart r9view. Those versions use a different D-Bus name and cannot receive requests from newer versions.
+
+By default each launch opens an independent window. With `window.single_instance = true`, the first participating viewer owns `io.github.krmykd.r9view` on the D-Bus session bus. Later launches request activation and optionally send a file or directory to that viewer. Focus depends on the desktop. During loading, file selection or saving, only the latest pending path is retained. An activation without a path leaves it intact. A failed replacement leaves the current image visible.
 
 Use `--new-window` to bypass registration and forwarding. Existing processes keep their startup setting. If the session bus or forwarding is unavailable, the viewer starts independently. The table below describes independent launches.
 

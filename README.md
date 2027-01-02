@@ -1,9 +1,9 @@
 # r9view
 
-[![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2FAkiraMiyakoda%2Fr9view%2Fmain%2FCargo.toml&query=package.version&prefix=v&label=version&style=flat-square&color=blue)](Cargo.toml)
-[![License](https://img.shields.io/github/license/AkiraMiyakoda/r9view?style=flat-square&color=orange)](LICENSE.md)
-[![Build](https://img.shields.io/github/actions/workflow/status/AkiraMiyakoda/r9view/build.yml?branch=main&event=push&label=build&style=flat-square)](https://github.com/AkiraMiyakoda/r9view/actions/workflows/build.yml)
-[![Tests](https://img.shields.io/github/actions/workflow/status/AkiraMiyakoda/r9view/tests.yml?branch=main&event=push&label=tests&style=flat-square)](https://github.com/AkiraMiyakoda/r9view/actions/workflows/tests.yml)
+[![Version](https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fkrmykd%2Fr9view%2Fmain%2FCargo.toml&query=package.version&prefix=v&label=version&style=flat-square&color=blue)](Cargo.toml)
+[![License](https://img.shields.io/github/license/krmykd/r9view?style=flat-square&color=orange)](LICENSE.md)
+[![Build](https://img.shields.io/github/actions/workflow/status/krmykd/r9view/build.yml?branch=main&event=push&label=build&style=flat-square)](https://github.com/krmykd/r9view/actions/workflows/build.yml)
+[![Tests](https://img.shields.io/github/actions/workflow/status/krmykd/r9view/tests.yml?branch=main&event=push&label=tests&style=flat-square)](https://github.com/krmykd/r9view/actions/workflows/tests.yml)
 
 r9view is a Linux image viewer for Wayland and X11. Its design goal is **Simple & Fast**.
 
@@ -110,7 +110,7 @@ dependencies. The default Cargo build still uses the system libheif.
 
 ### Download Linux packages from CI
 
-Open [Build](https://github.com/AkiraMiyakoda/r9view/actions/workflows/build.yml)
+Open [Build](https://github.com/krmykd/r9view/actions/workflows/build.yml)
 in GitHub Actions and select **Run workflow** to build a branch or tag.
 The workflow also runs on pull requests to main, pushes to main and tags
 starting with `v`. Each successful run provides separate Linux amd64 and arm64 artifacts, each

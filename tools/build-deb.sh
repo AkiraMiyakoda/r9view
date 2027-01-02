@@ -27,8 +27,8 @@ Version: $version
 Architecture: $deb_arch
 Section: graphics
 Priority: optional
-Maintainer: r9view <AkiraMiyakoda@users.noreply.github.com>
-Homepage: https://github.com/AkiraMiyakoda/r9view
+Maintainer: r9view <30318985+krmykd@users.noreply.github.com>
+Homepage: https://github.com/krmykd/r9view
 Installed-Size: $size
 Depends: $deps, fontconfig, libwayland-client0, libxkbcommon0, libx11-6, libxcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon-x11-0, libvulkan1
 Recommends: libde265-0, xdg-desktop-portal
