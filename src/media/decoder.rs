@@ -741,7 +741,8 @@ mod tests {
 
     #[test]
     fn detached_animation_replays_and_finishes_without_occupying_the_pool() -> crate::Result<()> {
-        let mut pool = PrefetchPool::default();
+        let (idle, released) = mpsc::channel();
+        let mut pool = PrefetchPool::new(1, move || { let _ = idle.send(()); });
         let (ready, done) = mpsc::channel();
         let path = PathBuf::from("tests/fixtures/decode/cycle.gif");
         let job = pool.submit(path.clone(), move || ready.send(()).unwrap())?.unwrap();
@@ -750,6 +751,7 @@ mod tests {
         // Exercise the worker-free fallback, including pause and manual replay.
         assert!(saved.live_bytes() > 0);
         saved.release();
+        released.recv_timeout(TIMEOUT)?;
         let frame_bytes = 48 * 32 * 4;
         assert_eq!(saved.bytes(), frame_bytes * 2);
         let (tx, rx) = mpsc::channel();
@@ -771,7 +773,10 @@ mod tests {
             .unwrap();
         done.recv_timeout(TIMEOUT)?;
         assert!(next.snapshot().is_some());
-        assert_eq!(pool.into_workers().count(), 1);
+        let handles=pool.into_workers().collect::<Vec<_>>();
+        assert_eq!(handles.len(),1);
+        for handle in handles {handle.join().unwrap();}
+
         clock.toggle_pause(now);
         for _ in 1..6 {
             let deadline = clock.deadline().unwrap();
