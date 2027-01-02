@@ -157,7 +157,10 @@ Set `APPIMAGE_RUNTIME` to a matching local runtime to avoid downloading it.
 The upstream continuous release can change. Review the new runtime before
 updating the checksum.
 
-The AppImage uses the host's graphics drivers, fonts and desktop services.
+Both package builders use the system FreeType library (2.11.1 or newer)
+instead of compiling a second copy. Regular Cargo builds are unchanged.
+The AppImage uses the host's FreeType, Fontconfig, graphics drivers, fonts
+and desktop services.
 Install `libde265-0` for HEVC images. If FUSE is unavailable, use
 `./target/r9view-x86_64.AppImage --appimage-extract-and-run photo.jpg`.
 For public distribution, also supply the corresponding library sources
