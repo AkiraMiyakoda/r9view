@@ -8,7 +8,8 @@ trap 'rm -rf "$work"' EXIT
 app=$work/package
 . ./tools/stage-package.sh
 
-version=$(cargo pkgid --locked | sed 's/.*[@#]//')-${DEB_REVISION:-1~local2}
+# Tagged builds set an empty suffix. Only an unset variable means a local build.
+version=$(cargo pkgid --locked | sed 's/.*[@#]//')${DEB_VERSION_SUFFIX-~local}
 dpkg --validate-version "$version"
 doc=$app/usr/share/doc/r9view
 mv "$app/usr/share/licenses" "$doc/licenses"

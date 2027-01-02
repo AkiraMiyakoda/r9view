@@ -129,9 +129,10 @@ run the AppImage directly. The artifact archive does not preserve executable
 permissions.
 
 A release tag must match the package version in Cargo.toml, for example
-`v0.4.1` for version `0.4.1`. Tagged builds use Debian revision `1`.
-Other builds include the workflow run number and attempt and sort below
-the tagged Debian package for the same version.
+`v0.4.1` for version `0.4.1`. Tagged Debian packages use the Cargo version
+without a Debian revision. Bump the patch version for packaging or dependency fixes.
+CI builds append `~ci<run>.<attempt>` and local builds append `~local`.
+Both sort below the release with the same Cargo version.
 
 Pushing a matching tag also creates a draft GitHub Release with both sets of packages,
 one shared source archive, a combined `SHA256SUMS` and a first-parent changelog since the previous version tag.
@@ -181,7 +182,7 @@ tools/build-heif.sh "$PWD/target/heif"
 tools/build-deb.sh
 ```
 
-Install the resulting file with `sudo apt install ./target/r9view_0.4.1-1~local2_$(dpkg --print-architecture).deb`,
+Install the resulting file with `sudo apt install ./target/r9view_0.4.1~local_$(dpkg --print-architecture).deb`,
 substituting the filename printed by the script. The package installs
 `/usr/bin/r9view`, a desktop launcher and a private HEVC plugin.
 APT normally installs the recommended `libde265-0` decoder. If you skip

@@ -54,13 +54,13 @@ jobs:
               echo "::error::Expected tag v$version for this Cargo.toml"
               exit 1
             fi
-            revision=1
+            suffix=""
             label="$version"
           else
-            revision="1~ci${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+            suffix="~ci${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
             label="$version-ci${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
           fi
-          echo "DEB_REVISION=$revision" >> "$GITHUB_ENV"
+          echo "DEB_VERSION_SUFFIX=$suffix" >> "$GITHUB_ENV"
           echo "label=$label" >> "$GITHUB_OUTPUT"
 
       - name: Install build dependencies
@@ -107,6 +107,9 @@ jobs:
           mv target/r9view_*_${DEB_ARCH}.deb dist/
           mv target/r9view-$ARCH.AppImage "dist/r9view-$LABEL-$ARCH.AppImage"
           cd dist
+          expected="${LABEL/-ci/~ci}"
+          test -f "r9view_${expected}_${DEB_ARCH}.deb"
+          test "$(dpkg-deb --field ./*.deb Version)" = "$expected"
           test "$(dpkg-deb --field ./*.deb Architecture)" = "$DEB_ARCH"
           dpkg-deb --extract ./*.deb deb
           desktop-file-validate deb/usr/share/applications/r9view.desktop
