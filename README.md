@@ -133,12 +133,9 @@ Other builds include the workflow run number and attempt and sort below
 the tagged Debian package for the same version.
 
 Pushing a matching tag also creates a draft GitHub Release with the four
-files and a first-parent changelog since the previous version tag. To
-generate the English overview, set the Actions secret `OPENAI_API_KEY`
-to an OpenAI API key. Codex generates an overview from the changelog
-using the API account’s quota. Without a key, or if generation fails,
-the overview is left for manual editing. Review the notes, add thanks,
-and publish manually in GitHub Releases. Reruns refresh draft assets only.
+files and a first-parent changelog since the previous version tag.
+Edit the overview and acknowledgements in the draft, review the change
+list, and publish manually in GitHub Releases. Reruns refresh draft assets only.
 Published releases are skipped. Manual workflow runs only build artifacts.
 
 ### Build a local AppImage (x86-64)
