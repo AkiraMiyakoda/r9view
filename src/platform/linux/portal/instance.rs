@@ -17,13 +17,13 @@ use zbus::fdo::RequestNameFlags;
 use super::DesktopEvent;
 use super::Portal;
 
-const NAME: &str = "io.github.AkiraMiyakoda.r9view";
-const OBJECT: &str = "/io/github/AkiraMiyakoda/r9view";
-const INTERFACE: &str = "io.github.AkiraMiyakoda.r9view.Application1";
+const NAME: &str = "io.github.krmykd.r9view";
+const OBJECT: &str = "/io/github/krmykd/r9view";
+const INTERFACE: &str = "io.github.krmykd.r9view.Application1";
 
 struct Application(Arc<dyn Fn(DesktopEvent) -> bool + Send + Sync>);
 
-#[zbus::interface(name = "io.github.AkiraMiyakoda.r9view.Application1")]
+#[zbus::interface(name = "io.github.krmykd.r9view.Application1")]
 impl Application {
     // An empty byte array requests activation without replacing the current image.
     fn open(&self, path: Vec<u8>, token: String) -> bool {
