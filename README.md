@@ -114,7 +114,8 @@ Open [Build](https://github.com/AkiraMiyakoda/r9view/actions/workflows/build.yml
 in GitHub Actions and select **Run workflow** to build a branch or tag.
 The workflow also runs on pull requests to main, pushes to main and tags
 starting with `v`. Each successful run provides separate Linux amd64 and arm64 artifacts, each
-containing a Debian package, an AppImage, a matching source archive and `SHA256SUMS`.
+containing a Debian package, an AppImage and `SHA256SUMS`. The matching
+`linux-source` artifact contains a shared source archive and its own checksum.
 
 Extract the archive and run these commands in the extracted directory.
 
@@ -128,12 +129,12 @@ run the AppImage directly. The artifact archive does not preserve executable
 permissions.
 
 A release tag must match the package version in Cargo.toml, for example
-`v0.4.0` for version `0.4.0`. Tagged builds use Debian revision `1`.
+`v0.4.1` for version `0.4.1`. Tagged builds use Debian revision `1`.
 Other builds include the workflow run number and attempt and sort below
 the tagged Debian package for the same version.
 
 Pushing a matching tag also creates a draft GitHub Release with both sets of packages,
-architecture-specific source archives, a combined `SHA256SUMS` and a first-parent changelog since the previous version tag.
+one shared source archive, a combined `SHA256SUMS` and a first-parent changelog since the previous version tag.
 Edit the overview and acknowledgements in the draft, review the change
 list, and publish manually in GitHub Releases. Reruns refresh draft assets only.
 Published releases are skipped. Manual workflow runs only build artifacts.
@@ -180,7 +181,7 @@ tools/build-heif.sh "$PWD/target/heif"
 tools/build-deb.sh
 ```
 
-Install the resulting file with `sudo apt install ./target/r9view_0.4.0-1~local2_$(dpkg --print-architecture).deb`,
+Install the resulting file with `sudo apt install ./target/r9view_0.4.1-1~local2_$(dpkg --print-architecture).deb`,
 substituting the filename printed by the script. The package installs
 `/usr/bin/r9view`, a desktop launcher and a private HEVC plugin.
 APT normally installs the recommended `libde265-0` decoder. If you skip

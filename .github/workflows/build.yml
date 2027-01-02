@@ -18,6 +18,9 @@ concurrency:
 jobs:
   build:
     name: Release packages (${{ matrix.deb }})
+    outputs:
+      label: ${{ steps.versions.outputs.label }}
+      msrv: ${{ steps.versions.outputs.msrv }}
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +45,7 @@ jobs:
           if [[ "$msrv" =~ ^[0-9]+\.[0-9]+$ ]]; then
             msrv="$msrv.0"
           fi
+          echo "msrv=$msrv" >> "$GITHUB_OUTPUT"
           rustup toolchain install "$msrv" --profile minimal
           rustup override set "$msrv"
           version=$(cargo pkgid --locked | sed 's/.*[@#]//')
@@ -79,8 +83,19 @@ jobs:
           tools/build-deb.sh
           tools/build-appimage.sh
 
-      - name: Collect sources and rebuild instructions
-        run: tools/build-sources.sh
+      - name: Record source inputs
+        run: |
+          mkdir -p inputs/codecs
+          cp target/avif/src/{dav1d,libavif}.tar.gz target/heif/src/libheif.tar.gz inputs/codecs/
+          rustc -Vv > inputs/TOOLCHAIN
+          dpkg-query -W libjpeg-turbo8-dev libde265-dev >> inputs/TOOLCHAIN
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: inputs-${{ matrix.deb }}
+          path: inputs/
+          compression-level: 0
+          if-no-files-found: error
 
       - name: Verify and collect packages
         env:
@@ -91,7 +106,6 @@ jobs:
           mkdir dist
           mv target/r9view_*_${DEB_ARCH}.deb dist/
           mv target/r9view-$ARCH.AppImage "dist/r9view-$LABEL-$ARCH.AppImage"
-          mv target/r9view-source.tar.gz "dist/r9view-$LABEL-$DEB_ARCH-source.tar.gz"
           cd dist
           test "$(dpkg-deb --field ./*.deb Architecture)" = "$DEB_ARCH"
           dpkg-deb --extract ./*.deb deb
@@ -107,7 +121,7 @@ jobs:
           test -s squashfs-root/usr/share/licenses/appimage/libfuse.txt
           test -s "$notices/THIRD_PARTY.md"
           test -s "$notices"/rust/epaint_default_fonts-*/UFL.txt
-          sha256sum ./*.deb ./*.AppImage ./*.tar.gz > SHA256SUMS
+          sha256sum ./*.deb ./*.AppImage > SHA256SUMS
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -115,15 +129,49 @@ jobs:
           path: |
             dist/*.deb
             dist/*.AppImage
-            dist/*.tar.gz
             dist/SHA256SUMS
+          compression-level: 0
+          if-no-files-found: error
+
+  sources:
+    name: Shared source archive
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: inputs-*
+          path: target
+
+      - name: Package sources for both architectures
+        env:
+          LABEL: ${{ needs.build.outputs.label }}
+          MSRV: ${{ needs.build.outputs.msrv }}
+        run: |
+          rustup toolchain install "$MSRV" --profile minimal
+          rustup override set "$MSRV"
+          tools/build-sources.sh
+          mkdir dist
+          mv target/r9view-source.tar.gz "dist/r9view-$LABEL-source.tar.gz"
+          cd dist
+          sha256sum ./*.tar.gz > SHA256SUMS
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r9view-${{ needs.build.outputs.label }}-linux-source
+          path: dist/
           compression-level: 0
           if-no-files-found: error
 
   draft:
     name: Prepare release draft
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
-    needs: build
+    needs: sources
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     permissions:
@@ -180,10 +228,14 @@ jobs:
           STATE: ${{ steps.release.outputs.state }}
         run: |
           mkdir dist
-          for arch in amd64 arm64; do
-            dir="artifacts/r9view-${GITHUB_REF_NAME#v}-linux-$arch"
+          for part in amd64 arm64 source; do
+            dir="artifacts/r9view-${GITHUB_REF_NAME#v}-linux-$part"
             (cd "$dir" && sha256sum --check SHA256SUMS)
-            mv "$dir"/*.deb "$dir"/*.AppImage "$dir"/*.tar.gz dist/
+            if [[ "$part" == source ]]; then
+              mv "$dir"/*.tar.gz dist/
+            else
+              mv "$dir"/*.deb "$dir"/*.AppImage dist/
+            fi
             cat "$dir/SHA256SUMS" >> dist/SHA256SUMS
           done
           (cd dist && sha256sum --check SHA256SUMS)
