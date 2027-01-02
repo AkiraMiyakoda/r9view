@@ -742,7 +742,9 @@ mod tests {
     #[test]
     fn detached_animation_replays_and_finishes_without_occupying_the_pool() -> crate::Result<()> {
         let (idle, released) = mpsc::channel();
-        let mut pool = PrefetchPool::new(1, move || { let _ = idle.send(()); });
+        let mut pool = PrefetchPool::new(1, move || {
+            let _ = idle.send(());
+        });
         let (ready, done) = mpsc::channel();
         let path = PathBuf::from("tests/fixtures/decode/cycle.gif");
         let job = pool.submit(path.clone(), move || ready.send(()).unwrap())?.unwrap();
@@ -773,9 +775,11 @@ mod tests {
             .unwrap();
         done.recv_timeout(TIMEOUT)?;
         assert!(next.snapshot().is_some());
-        let handles=pool.into_workers().collect::<Vec<_>>();
-        assert_eq!(handles.len(),1);
-        for handle in handles {handle.join().unwrap();}
+        let handles = pool.into_workers().collect::<Vec<_>>();
+        assert_eq!(handles.len(), 1);
+        for handle in handles {
+            handle.join().unwrap();
+        }
 
         clock.toggle_pause(now);
         for _ in 1..6 {

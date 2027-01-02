@@ -196,6 +196,8 @@ pub struct DecoderPool {
     closing: Vec<thread::JoinHandle<()>>,
     shutdown: Cancel,
     normal: usize,
+    #[cfg(test)]
+    before_idle: Option<Notice>,
     wake: Wake,
 }
 
@@ -214,6 +216,8 @@ impl DecoderPool {
             workers: Vec::new(),
             closing: Vec::new(),
             shutdown: Cancel::default(),
+            #[cfg(test)]
+            before_idle: None,
             normal: (count.min(PREFETCH_LIMIT) + 1).max(2),
             wake: Arc::new(wake),
         }
@@ -237,12 +241,14 @@ impl DecoderPool {
             return Ok(Some(&mut self.workers[i]));
         }
 
-        self.reap();
+        self.closing.retain(|handle| !handle.is_finished());
         let used = self.workers.len() + self.closing.len();
         if used >= self.normal {
             let cancelling = self.cancelling();
             if used > self.normal || !cancelling || !display {
-                return Ok(None);
+                // A draining worker can become idle between the first scan
+                // and the spare check. Only the UI can assign an idle slot.
+                return Ok(self.workers.iter_mut().find(|worker| worker.idle()));
             }
         }
 
@@ -252,6 +258,14 @@ impl DecoderPool {
 
     pub fn promote(
         &mut self, job: PrefetchJob, emit: impl Fn(Decoded) -> bool + Send + 'static,
+    ) -> std::io::Result<Decoder> {
+        let mut job = job;
+        self.try_promote(&mut job, emit)
+    }
+
+    /// Leave the receiver with the caller until a display slot is reserved.
+    pub fn try_promote(
+        &mut self, job: &mut PrefetchJob, emit: impl Fn(Decoded) -> bool + Send + 'static,
     ) -> std::io::Result<Decoder> {
         job.select(Some(self), Box::new(emit))
     }
@@ -279,8 +293,13 @@ impl DecoderPool {
             outcome = Ok(Some(saved));
         }
 
+        self.assign(path, emit, || outcome)
+    }
+
+    fn assign(&mut self, path: PathBuf, emit: Emit, take: impl FnOnce() -> Outcome) -> std::io::Result<Decoder> {
         let wake = self.wake.clone();
         let worker = self.slot(true)?.ok_or(std::io::ErrorKind::WouldBlock)?;
+        let outcome = take();
         let gate = Handoff::new(Cancel::default(), Phase::Displaying);
         let (mut decoder, display) = Decoder::endpoints(path, gate.cancel.clone(), emit);
         decoder.promotion = Arc::downgrade(&gate);
@@ -340,6 +359,8 @@ impl DecoderPool {
 
         let shutdown = self.shutdown.clone();
         let wake = self.wake.clone();
+        #[cfg(test)]
+        let barrier = self.before_idle.take();
         let Some(worker) = self.slot(false)? else {
             return Ok(None);
         };
@@ -412,6 +433,14 @@ impl DecoderPool {
             }
             None
         };
+        #[cfg(test)]
+        let job = move || {
+            let notice = job();
+            if let Some(barrier) = barrier {
+                barrier();
+            }
+            notice
+        };
         worker.start(gate.clone(), Box::new(job), wake)?;
         Ok(Some(PrefetchJob {
             path: target,
@@ -438,7 +467,7 @@ impl DecoderPool {
             || self
                 .workers
                 .iter()
-                .any(|w| !w.idle() && w.gate.as_ref().is_some_and(|g| g.reclaimed.load(Ordering::Relaxed)))
+                .any(|w| w.gate.as_ref().is_some_and(|g| g.reclaimed.load(Ordering::Relaxed)))
         {
             return;
         }
@@ -527,11 +556,11 @@ impl PrefetchJob {
         saved.filter(|_| !self.cancelled())
     }
 
-    pub fn activate(self, emit: impl Fn(Decoded) -> bool + Send + 'static) -> std::io::Result<Decoder> {
+    pub fn activate(mut self, emit: impl Fn(Decoded) -> bool + Send + 'static) -> std::io::Result<Decoder> {
         self.select(None, Box::new(emit))
     }
 
-    fn select(mut self, pool: Option<&mut DecoderPool>, emit: Emit) -> std::io::Result<Decoder> {
+    fn select(&mut self, pool: Option<&mut DecoderPool>, emit: Emit) -> std::io::Result<Decoder> {
         if self.cancelled() {
             return Ok(Decoder::endpoints(self.path.clone(), Cancel::default(), emit).0);
         }
@@ -543,15 +572,17 @@ impl PrefetchJob {
             }
             Err(emit) => emit,
         };
-        let result = self
-            .receiver
-            .try_recv()
-            .unwrap_or(Err(Failure::Worker("prefetch worker stopped")));
-        self.owned = false;
+        let path = self.path.clone();
+        let mut take = || {
+            self.owned = false;
+            self.receiver
+                .try_recv()
+                .unwrap_or(Err(Failure::Worker("prefetch worker stopped")))
+        };
         if let Some(pool) = pool {
-            pool.schedule(self.path.clone(), result, emit)
+            pool.assign(path, emit, take)
         } else {
-            Decoder::start(self.path.clone(), Initial::Promoted(result), emit)
+            Decoder::start(path, Initial::Promoted(take()), emit)
         }
     }
 }
@@ -686,6 +717,115 @@ mod tests {
         for handle in pool.into_workers() {
             handle.join().unwrap();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn published_outcome_survives_display_backpressure() -> crate::Result<()> {
+        for kind in ["jpg", "svg", "error", "replace", "cancel"] {
+            let tmp = tempfile::tempdir()?;
+            let path = tmp.path().join("test");
+            match kind {
+                "jpg" | "cancel" => {
+                    std::fs::copy("tests/fixtures/oriented.jpg", &path)?;
+                }
+                "svg" => {
+                    std::fs::copy("tests/fixtures/formats/embedded.svg", &path)?;
+                }
+                _ => std::fs::write(&path, b"broken")?,
+            }
+
+            let (wake, idle) = mpsc::channel();
+            let mut pool = DecoderPool::new(1, move || {
+                let _ = wake.send(());
+            });
+            let (release, hold) = mpsc::channel();
+            pool.slot(true)?.unwrap().start(
+                Handoff::new(Cancel::default(), Phase::Displaying),
+                Box::new(move || {
+                    hold.recv_timeout(TIMEOUT).unwrap();
+                    None
+                }),
+                Arc::new(|| {}),
+            )?;
+            let (published, wait) = mpsc::channel();
+            let (resume, blocked) = mpsc::channel();
+            pool.before_idle = Some(Box::new(move || {
+                published.send(()).unwrap();
+                blocked.recv_timeout(TIMEOUT).unwrap();
+            }));
+            let (ready, notice) = mpsc::channel();
+            let (trace, events) = mpsc::channel();
+            let cancel = Cancel::default();
+            let stop = cancel.clone();
+            let source = path.clone();
+            let mut job = pool
+                .dispatch(
+                    path.clone(),
+                    cancel,
+                    Box::new(move |local| {
+                        crate::animation::trace::SINK.set(Some(trace));
+                        let result = Snapshot::speculate(&source, &stop, local);
+                        if let Err(Failure::Decode { stamp, .. }) = result {
+                            return Err(Failure::Decode {
+                                stamp,
+                                message: "original failure".into(),
+                            });
+                        }
+
+                        result
+                    }),
+                    move || ready.send(()).unwrap(),
+                )?
+                .unwrap();
+            wait.recv_timeout(TIMEOUT)?;
+            assert_eq!(events.recv_timeout(TIMEOUT)?.0, "open");
+            assert!(notice.try_recv().is_err());
+            for _ in 0..3 {
+                assert!(
+                    pool.try_promote(&mut job, |_| panic!())
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                );
+                assert!(job.owned);
+            }
+
+            if kind == "replace" {
+                std::fs::copy("tests/fixtures/oriented.jpg", &path)?;
+            }
+
+            if kind == "cancel" {
+                let gate = job.gate.clone();
+                drop(job);
+                assert!(gate.cancel.stopped());
+                resume.send(())?;
+            } else {
+                resume.send(())?;
+                idle.recv_timeout(TIMEOUT)?;
+                notice.recv_timeout(TIMEOUT)?;
+                let (tx, rx) = mpsc::channel();
+                let mut display = pool.try_promote(&mut job, move |e| tx.send(e).is_ok())?;
+                assert!(!job.owned);
+                match rx.recv_timeout(TIMEOUT)? {
+                    Decoded::Loaded { .. } if matches!(kind, "jpg" | "replace") => {}
+                    Decoded::SvgReady(_) if kind == "svg" => {}
+                    Decoded::Failed(msg) if kind == "error" => assert!(msg.ends_with("original failure")),
+                    _ => panic!("{kind}"),
+                }
+
+                display.shutdown();
+                if kind == "replace" {
+                    assert_eq!(events.recv_timeout(TIMEOUT)?.0, "open");
+                }
+
+                assert!(events.try_recv().is_err());
+            }
+
+            release.send(())?;
+            for worker in pool.into_workers() {
+                worker.join().unwrap();
+            }
+        }
+
         Ok(())
     }
 

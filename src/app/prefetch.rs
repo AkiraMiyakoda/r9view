@@ -64,6 +64,7 @@ pub(super) struct Prefetch {
     // Indices in the current plan only. Never queue behind a running decode.
     pending: VecDeque<usize>,
     active: Option<(u64, PrefetchJob)>,
+    deferred: Option<PrefetchJob>,
     cached: Vec<(PathBuf, Snapshot)>,
     history: VecDeque<(PathBuf, Snapshot)>,
 }
@@ -95,6 +96,7 @@ impl Prefetch {
     }
 
     fn replan(&mut self, folder: Option<&Folder>, current: &Path, budget: usize) {
+        self.deferred.take();
         self.history
             .retain(|(p, _)| p != current && p.parent() == current.parent());
         self.pending.clear();
@@ -211,8 +213,26 @@ impl Prefetch {
     pub fn display(
         &mut self, path: &Path, emit: impl Fn(Decoded) -> bool + Send + 'static,
     ) -> std::io::Result<Decoder> {
+        // Detach the ID before attempting promotion. A delayed ready event
+        // must never take the receiver away from a blocked display request.
+        self.deferred.take_if(|job| job.path() != path);
         if let Some((_, job)) = self.active.take_if(|(_, job)| job.path() == path) {
-            return self.pool.promote(job, emit);
+            self.deferred = Some(job);
+        }
+
+        if let Some(job) = &mut self.deferred {
+            let result = self.pool.try_promote(job, emit);
+            if result
+                .as_ref()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                self.pool
+                    .reclaim(self.cached.iter_mut().rev().map(|(_, s)| s), &mut self.active);
+            } else {
+                self.deferred.take();
+            }
+
+            return result;
         }
 
         let selected = self.cached.iter().position(|(p, _)| p == path);
