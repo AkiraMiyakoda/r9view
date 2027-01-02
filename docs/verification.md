@@ -21,16 +21,17 @@ With `cargo-audit` installed, run `cargo audit --deny warnings` against the chec
 | --- | --- |
 | Natural sorting, position of unlisted names, boundary conditions | [Folder tests](../src/app/folder.rs) |
 | Still image selection, frame sequences, loop counts and SVG references | [Format fixtures](../tests/formats.rs) |
+| Neighbor selection, promotion, cancellation, worker reuse and cache eviction | [Plan tests](../src/app/prefetch.rs), [pool tests](../src/media/decoder/pool.rs) and [decoder tests](../src/media/decoder.rs) |
 | Playback deadlines and pause state | [Animation tests](../src/media/animation.rs) |
 | Zoom calculations and scrollbar geometry | [View tests](../src/render/view.rs) and [scroll tests](../src/ui/scroll.rs) |
 | Export naming, output pixels and replacement checks | [Save tests](../src/media/save.rs) |
 | Configuration completion, persistence and key collisions | [CLI tests](../tests/config.rs), [file tests](../src/config/file.rs) and [keymap tests](../src/config/keymap.rs) |
 | Settings controls, draft changes and shortcut capture | [Settings UI tests](../src/window/settings/ui_tests.rs) and [shortcut capture tests](../src/window/settings/keys.rs) |
 
-Two additional tests require a wgpu adapter and a Japanese system font respectively. Run them explicitly on a suitable host.
+The ignored tests require a wgpu adapter, Japanese font support, a private D-Bus session and a libheif build without a built-in HEVC decoder. Point the plugin path at an empty directory for this run.
 
 ```sh
-cargo +1.92.0 test --locked -- --ignored
+LIBHEIF_PLUGIN_PATH="$(mktemp -d)" dbus-run-session -- cargo +1.92.0 test --locked -- --ignored
 ```
 
 ## Offscreen rendering
@@ -66,6 +67,8 @@ target/debug/r9view "$work/images"
 
 | Scenario | Steps | Expected observation |
 | --- | --- | --- |
+| [Bounded prefetch](media.md#prefetch-and-history) | Open a folder of small images with both counts set to 100 in the file. Check the log and inspect `ps -T -p PID -o comm` during navigation. Repeat with both counts zero after restarting. | Up to four unique neighbors per plan. At most two `image-prefetch` threads, normally one, and none when disabled. Completed GIFs do not accumulate descriptors in `/proc/PID/fd`. |
+| [Promotion and exit](media.md#decode-cancellation) | Select a large image during its speculative decode, immediately advance to a small one and then repeat while quitting. | The unchanged large image starts decoding only once. The latest selection wins. All read workers share one 500 ms exit grace period. |
 | [Rapid transitions](rendering.md#edits-and-transitions) | With a 250 ms transition, step through contrasting images at 100 ms intervals. Pause, then step once. Repeat with both fade modes and with a held arrow key. | The first move animates. Rapid steps show individual images without accumulating blends. After the pause, the next single step animates again. |
 | [Rapid navigation](viewer.md#opening-and-replacing-images) | Disable the image cache. Place two large JPEGs between two small images. Starting on the first file, press Right three times during decoding. Then press Left and immediately Right. | The last file appears. For navigation lasting more than 100 ms, the bar shows the latest requested position and filename while the title stays with the displayed file. Fast loads skip the loading label. Superseded decodes that reached a checkpoint log `cancelled` without a failure toast. Reversing to the last file keeps its view. |
 | [Directory navigation](viewer.md#directory-snapshot) | With defaults, press Right twice, then Left. Wait for each navigation to finish before pressing the next key. | Start at `photo2.png` (1 of 3). Skip the corrupt entry to `photo10.png` (3 of 3), stop there, then return to the first file. |

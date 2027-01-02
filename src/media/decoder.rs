@@ -3,7 +3,9 @@
 // This software is released under the MIT License.
 // https://opensource.org/licenses/MIT
 
-//! One independent decode stream per image. The UI never waits for a frame.
+//! Independent display streams and worker-free snapshots for speculative reads.
+mod pool;
+
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -16,6 +18,8 @@ use std::thread;
 use std::time::Instant;
 
 use image::RgbaImage;
+pub use pool::PrefetchJob;
+pub use pool::PrefetchPool;
 
 use super::animation::Media;
 use super::animation::Playback;
@@ -31,7 +35,6 @@ use crate::system::stamp;
 
 type Size = (u32, u32);
 enum Request {
-    Activate,
     Next,
     Replay,
     Svg(Size),
@@ -94,51 +97,107 @@ impl RetiredDecoders {
     }
 }
 
-/// A displayed image without a running worker or a live playback clock.
+/// A worker-independent image. Only SVG can be cached before rendering.
 pub struct Snapshot {
     stamp: Stamp,
-    first: Arc<RgbaImage>,
-    document: Option<formats::Svg>,
-    replay: Option<Replay>,
+    image: Cached,
     info: Info,
 }
 
-impl Snapshot {
-    fn restore(self, path: &Path, cancel: &Cancel, rendered: &mut Option<Arc<RgbaImage>>) -> Option<(Prepared, Info)> {
-        let prepared = if let Some(svg) = self.document {
-            *rendered = Some(self.first);
-            Prepared::Svg(svg)
-        } else {
-            let animation = match self.replay {
-                Some(replay) => Some(replay.restart(&self.first, || {
-                    let file = super::input::open_input(path).ok()?;
-                    let meta = file.metadata().ok()?;
-                    if Stamp::from_metadata(&meta)? != self.stamp {
-                        return None;
-                    }
+enum Cached {
+    Raster {
+        first: Arc<RgbaImage>,
+        replay: Option<Replay>,
+    },
+    Svg {
+        document: formats::Svg,
+        rendered: Option<Arc<RgbaImage>>,
+    },
+}
 
-                    Input::file(file, &meta, cancel).ok()
-                })?),
-                None => None,
-            };
-            Prepared::Raster(Media {
-                first: self.first,
-                animation,
-            })
+impl Cached {
+    fn raster(media: &Media) -> Self {
+        Self::Raster {
+            first: media.first.clone(),
+            replay: media.animation.as_ref().map(Replay::new),
+        }
+    }
+}
+
+impl Snapshot {
+    fn prepare(path: &Path, cancel: &Cancel) -> pool::Outcome {
+        if cancel.stopped() {
+            return Err(pool::Failure::Cancelled);
+        }
+
+        let Some(before) = stamp(path).filter(|s| s.len <= crate::config::image_cache_limit() as u64) else {
+            // Unstampable inputs and large files are display-only.
+            return Ok(None);
+        };
+        let data = read(path, "prefetch", cancel);
+        if cancel.stopped() {
+            return Err(pool::Failure::Cancelled);
+        }
+
+        if stamp(path) != Some(before) {
+            return Ok(None);
+        }
+
+        let (prepared, info) = data.map_err(|e| pool::Failure::Decode {
+            stamp: before,
+            message: e.to_string(),
+        })?;
+        let image = match prepared {
+            Prepared::Svg(document) => Cached::Svg {
+                document,
+                rendered: None,
+            },
+            Prepared::Raster(media) => Cached::raster(&media),
+        };
+        Ok(Some(Self {
+            stamp: before,
+            image,
+            info,
+        }))
+    }
+
+    fn restore(self, path: &Path, cancel: &Cancel, rendered: &mut Option<Arc<RgbaImage>>) -> Option<(Prepared, Info)> {
+        let prepared = match self.image {
+            Cached::Svg {
+                document,
+                rendered: pixels,
+            } => {
+                *rendered = pixels;
+                Prepared::Svg(document)
+            }
+            Cached::Raster { first, replay } => {
+                let animation = match replay {
+                    Some(replay) => Some(replay.restart(&first, || {
+                        let file = super::input::open_input(path).ok()?;
+                        let meta = file.metadata().ok()?;
+                        if Stamp::from_metadata(&meta)? != self.stamp {
+                            return None;
+                        }
+
+                        Input::file(file, &meta, cancel).ok()
+                    })?),
+                    None => None,
+                };
+                Prepared::Raster(Media { first, animation })
+            }
         };
         Some((prepared, self.info))
     }
 
     pub fn bytes(&self) -> usize {
-        if let Some(replay) = &self.replay {
-            return replay.bytes(&self.first);
+        match &self.image {
+            Cached::Raster { first, replay } => {
+                replay.as_ref().map_or_else(|| first.as_raw().len(), |r| r.bytes(first))
+            }
+            Cached::Svg { rendered, .. } => usize::try_from(self.stamp.len)
+                .unwrap_or(usize::MAX)
+                .saturating_add(rendered.as_ref().map_or(0, |p| p.as_raw().len())),
         }
-        let document = if self.document.is_some() {
-            self.stamp.len as usize
-        } else {
-            0
-        };
-        self.first.as_raw().len().saturating_add(document)
     }
 }
 
@@ -169,23 +228,15 @@ fn read(path: &Path, source: &str, cancel: &Cancel) -> crate::Result<(Prepared, 
     Ok((image, Info::new(format, path, animated, len)))
 }
 
-type Ready = Box<dyn FnOnce(usize) -> bool + Send>;
+enum Initial {
+    File,
+    Snapshot(Snapshot),
+    Promoted(PrefetchJob),
+}
 
 impl Decoder {
     pub fn spawn(path: PathBuf, emit: impl Fn(Decoded) -> bool + Send + 'static) -> std::io::Result<Self> {
-        Self::start(path, None, None, emit)
-    }
-
-    /// Prepare on the decoder thread, then park until selected or retired.
-    pub fn prefetch(
-        path: PathBuf, ready: impl FnOnce(usize) -> bool + Send + 'static,
-        emit: impl Fn(Decoded) -> bool + Send + 'static,
-    ) -> std::io::Result<Self> {
-        Self::start(path, Some(Box::new(ready)), None, emit)
-    }
-
-    pub fn activate(&self) -> crate::Result<()> {
-        self.send(Request::Activate)
+        Self::start(path, Initial::File, emit)
     }
 
     /// Detach the displayed data before retiring the worker. A new worker
@@ -197,11 +248,11 @@ impl Decoder {
     pub fn restore(
         path: PathBuf, saved: Snapshot, emit: impl Fn(Decoded) -> bool + Send + 'static,
     ) -> std::io::Result<Self> {
-        Self::start(path, None, Some(saved), emit)
+        Self::start(path, Initial::Snapshot(saved), emit)
     }
 
     fn start(
-        path: PathBuf, ready: Option<Ready>, saved: Option<Snapshot>, emit: impl Fn(Decoded) -> bool + Send + 'static,
+        path: PathBuf, initial: Initial, emit: impl Fn(Decoded) -> bool + Send + 'static,
     ) -> std::io::Result<Self> {
         let (request, requests) = mpsc::sync_channel(1);
         let snapshot = Arc::new(Mutex::new(None));
@@ -216,43 +267,39 @@ impl Decoder {
                 return;
             }
 
-            let mut loaded = None;
-            let mut rendered = None;
-            let mut before = stamp(&path);
-            if let Some(saved) = saved.filter(|saved| Some(saved.stamp) == before)
-                && let Some(data) = saved.restore(&path, &stop, &mut rendered)
-            {
-                let _ = writeln!(std::io::stdout(), "[display] reuse history {path:?}");
-                loaded = Some(Ok(data));
-            } else if let Some(ready) = ready {
-                if before.is_some_and(|file| file.len <= crate::config::image_cache_limit() as u64) {
-                    loaded = Some(read(&path, "prefetch", &stop));
-                }
+            let saved = match initial {
+                Initial::File => None,
+                Initial::Snapshot(saved) => Some(saved),
+                Initial::Promoted(job) => match job.wait(&stop) {
+                    Ok(saved) => saved,
+                    Err(pool::Failure::Decode { stamp: failed, message }) => {
+                        if !stop.stopped() && stamp(&path) == Some(failed) {
+                            emit(Decoded::Failed(format!("{}: {message}", path.display())));
+                            return;
+                        }
 
-                // A navigation request can arrive before decoding finishes. In
-                // that case Activate is already queued and no work is repeated.
-                let cost = match (&loaded, before) {
-                    (Some(Ok((Prepared::Raster(media), _))), Some(_)) => media.prefetched_bytes(),
-                    (Some(Ok((Prepared::Svg(_), _))), Some(file)) => file.len as usize,
-                    _ => 0,
-                };
-                if stop.stopped()
-                    || !ready(cost)
-                    || !matches!(requests.recv(), Ok(Request::Activate))
-                    || stop.stopped()
-                {
-                    return;
-                }
-
-                let now = stamp(&path);
-                if before != now {
-                    before = now;
-                    loaded = None;
-                } else if matches!(loaded, Some(Ok(_))) {
-                    let _ = writeln!(std::io::stdout(), "[display] reuse prefetch {path:?}");
-                }
+                        None
+                    }
+                    Err(pool::Failure::Cancelled) => return,
+                    Err(pool::Failure::Worker(e)) => {
+                        emit(Decoded::Failed(format!("{}: {e}", path.display())));
+                        return;
+                    }
+                },
+            };
+            if stop.stopped() {
+                return;
             }
 
+            let mut rendered = None;
+            let before = stamp(&path);
+            let loaded = saved
+                .filter(|saved| Some(saved.stamp) == before)
+                .and_then(|saved| saved.restore(&path, &stop, &mut rendered))
+                .map(|data| {
+                    let _ = writeln!(std::io::stdout(), "[display] reuse snapshot {path:?}");
+                    Ok(data)
+                });
             let (prepared, info) = match loaded.unwrap_or_else(|| read(&path, "display", &stop)) {
                 Ok(data) => data,
                 Err(e) => {
@@ -297,9 +344,13 @@ impl Decoder {
             if let Some(stamp) = before {
                 let saved = Snapshot {
                     stamp,
-                    first: media.first.clone(),
-                    document: document.clone(),
-                    replay: media.animation.as_ref().map(Replay::new),
+                    image: match &document {
+                        Some(svg) => Cached::Svg {
+                            document: svg.clone(),
+                            rendered: Some(media.first.clone()),
+                        },
+                        None => Cached::raster(&media),
+                    },
                     info: info.clone(),
                 };
                 if saved.bytes() <= crate::config::image_cache_limit() {
@@ -323,8 +374,9 @@ impl Decoder {
                     let frame = svg.render(size).map(Arc::new).map_err(|e| e.to_string());
                     if let Ok(pixels) = &frame
                         && let Some(saved) = shared.lock().unwrap().as_mut()
+                        && let Cached::Svg { rendered, .. } = &mut saved.image
                     {
-                        saved.first = pixels.clone();
+                        *rendered = Some(pixels.clone());
                     }
 
                     if !emit(Decoded::SvgFrame(frame)) {
@@ -348,7 +400,9 @@ impl Decoder {
                 if !cached
                     && animation.is_cached()
                     && let Some(saved) = shared.lock().unwrap().as_mut()
-                    && let Some(replay) = &mut saved.replay
+                    && let Cached::Raster {
+                        replay: Some(replay), ..
+                    } = &mut saved.image
                 {
                     replay.complete(&animation);
                 }
@@ -504,22 +558,114 @@ mod tests {
         let mut file = std::fs::File::create_new(&path)?;
         std::io::copy(&mut std::fs::File::open("tests/fixtures/checker.png")?, &mut file)?;
         drop(file);
-        let (ready, sizes) = mpsc::channel();
+        let (ready, done) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
-        let decoder = Decoder::prefetch(
-            path.clone(),
-            move |n| ready.send(n).is_ok(),
-            move |e| tx.send(e).is_ok(),
-        )?;
-        assert_eq!(sizes.recv_timeout(TIMEOUT)?, 512 * 512 * 4);
+        let mut pool = PrefetchPool::default();
+        let job = pool.submit(path.clone(), move || ready.send(()).unwrap())?.unwrap();
+        done.recv_timeout(TIMEOUT)?;
+        let saved = job.snapshot().unwrap();
+        assert_eq!(saved.bytes(), 512 * 512 * 4);
         std::fs::copy("tests/fixtures/oriented.jpg", &path)?;
-        decoder.activate()?;
+        let _decoder = Decoder::restore(path.clone(), saved, move |e| tx.send(e).is_ok())?;
         let event = rx.recv_timeout(TIMEOUT)?;
         std::fs::remove_file(path)?;
         let Decoded::Loaded { first, .. } = event else {
             panic!("expected updated file")
         };
         assert_eq!(first.dimensions(), (320, 480));
+        Ok(())
+    }
+
+    #[test]
+    fn completed_prefetch_reuses_pixels_and_revalidates_on_promotion() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("photo.png");
+        std::fs::copy("tests/fixtures/position.png", &path)?;
+        let mut pool = PrefetchPool::default();
+        let (tx, rx) = mpsc::channel();
+        let job = pool.submit(path.clone(), move || tx.send(()).unwrap())?.unwrap();
+        rx.recv_timeout(TIMEOUT)?;
+        let saved = job.snapshot().unwrap();
+        let Cached::Raster { first, .. } = &saved.image else {
+            panic!()
+        };
+        let expected = first.clone();
+        let (tx, rx) = mpsc::channel();
+        let _decoder = Decoder::restore(path.clone(), saved, move |e| tx.send(e).is_ok())?;
+        let Decoded::Loaded { first, .. } = rx.recv_timeout(TIMEOUT)? else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(&first, &expected));
+
+        for deleted in [false, true] {
+            let (done, ready) = mpsc::channel();
+            let job = pool.submit(path.clone(), move || done.send(()).unwrap())?.unwrap();
+            ready.recv_timeout(TIMEOUT)?;
+            if deleted {
+                std::fs::remove_file(&path)?;
+            } else {
+                std::fs::copy("tests/fixtures/oriented.jpg", &path)?;
+            }
+
+            let (tx, rx) = mpsc::channel();
+            let _decoder = job.activate(move |e| tx.send(e).is_ok())?;
+            let event = rx.recv_timeout(TIMEOUT)?;
+            if deleted {
+                assert!(matches!(event, Decoded::Failed(_)));
+            } else {
+                assert!(matches!(event, Decoded::Loaded { first, .. } if first.dimensions() == (320,480)));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefetched_animation_replays_and_finishes_without_occupying_the_pool() -> crate::Result<()> {
+        let mut pool = PrefetchPool::default();
+        let (ready, done) = mpsc::channel();
+        let path = PathBuf::from("tests/fixtures/decode/cycle.gif");
+        let job = pool.submit(path.clone(), move || ready.send(()).unwrap())?.unwrap();
+        done.recv_timeout(TIMEOUT)?;
+        let saved = job.snapshot().unwrap();
+        let frame_bytes = 48 * 32 * 4;
+        assert_eq!(saved.bytes(), frame_bytes * 2);
+        let (tx, rx) = mpsc::channel();
+        let display = Decoder::restore(path, saved, move |e| tx.send(e).is_ok())?;
+        let Decoded::Loaded {
+            playback: Some(mut clock),
+            ..
+        } = rx.recv_timeout(TIMEOUT)?
+        else {
+            panic!()
+        };
+        let now = Instant::now();
+        clock.start(now);
+        clock.toggle_pause(now);
+        assert!(clock.deadline().is_none());
+        let (ready, done) = mpsc::channel();
+        let next = pool
+            .submit("tests/fixtures/oriented.jpg".into(), move || ready.send(()).unwrap())?
+            .unwrap();
+        done.recv_timeout(TIMEOUT)?;
+        assert!(next.snapshot().is_some());
+        assert_eq!(pool.into_workers().count(), 1);
+        clock.toggle_pause(now);
+        for _ in 1..6 {
+            let deadline = clock.deadline().unwrap();
+            assert!(clock.advance(deadline).is_some());
+            display.request_next()?;
+            match rx.recv_timeout(TIMEOUT)? {
+                Decoded::Next(Some(frame)) => clock.supply(frame),
+                Decoded::Next(None) => clock.finish(),
+                _ => panic!("playback failed"),
+            }
+        }
+
+        assert!(clock.deadline().is_none());
+        assert!(clock.request_replay(now));
+        display.request_replay()?;
+        assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Next(Some(_))));
+        assert_eq!(display.take_snapshot().unwrap().bytes(), frame_bytes * 3);
         Ok(())
     }
 
@@ -549,16 +695,25 @@ mod tests {
 
     #[test]
     fn prefetched_svg_waits_for_display_size() -> crate::Result<()> {
-        let (ready, sizes) = mpsc::channel();
+        let (ready, done) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
-        let decoder = Decoder::prefetch(
-            "tests/fixtures/formats/embedded.svg".into(),
-            move |n| ready.send(n).is_ok(),
-            move |e| tx.send(e).is_ok(),
-        )?;
-        assert!(sizes.recv_timeout(TIMEOUT)? > 0);
+        let mut pool = PrefetchPool::default();
+        let job = pool
+            .submit("tests/fixtures/formats/embedded.svg".into(), move || {
+                ready.send(()).unwrap()
+            })?
+            .unwrap();
+        done.recv_timeout(TIMEOUT)?;
+        let saved = job.snapshot().unwrap();
+        assert!(matches!(saved.image, Cached::Svg { rendered: None, .. }));
+        assert_eq!(
+            saved.bytes() as u64,
+            std::fs::metadata("tests/fixtures/formats/embedded.svg")?.len()
+        );
         assert!(rx.try_recv().is_err());
-        decoder.activate()?;
+        let decoder = Decoder::restore("tests/fixtures/formats/embedded.svg".into(), saved, move |e| {
+            tx.send(e).is_ok()
+        })?;
         assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::SvgReady(_)));
         decoder.request_svg((120, 90))?;
         let Decoded::Loaded { first, .. } = rx.recv_timeout(TIMEOUT)? else {
@@ -586,16 +741,15 @@ mod tests {
 
     #[test]
     fn failed_prefetch_is_silent_until_selected() -> crate::Result<()> {
-        let (ready, sizes) = mpsc::channel();
+        let (ready, done) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
-        let decoder = Decoder::prefetch(
-            "Cargo.toml".into(),
-            move |n| ready.send(n).is_ok(),
-            move |e| tx.send(e).is_ok(),
-        )?;
-        assert_eq!(sizes.recv_timeout(TIMEOUT)?, 0);
+        let mut pool = PrefetchPool::default();
+        let job = pool
+            .submit("Cargo.toml".into(), move || ready.send(()).unwrap())?
+            .unwrap();
+        done.recv_timeout(TIMEOUT)?;
         assert!(rx.try_recv().is_err());
-        decoder.activate()?;
+        let _decoder = job.activate(move |e| tx.send(e).is_ok())?;
         assert!(matches!(rx.recv_timeout(TIMEOUT)?, Decoded::Failed(_)));
         Ok(())
     }

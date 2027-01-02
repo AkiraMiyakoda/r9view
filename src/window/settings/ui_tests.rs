@@ -233,5 +233,40 @@ fn apply_cancel_and_save() -> Result<()> {
     assert!(!ui.editor.dirty());
     assert!(Config::load_or_create(&path)?.navigation.descending);
     assert!(r9view::config::keymap::get().owner("Ctrl+O").is_none());
+
+    let legacy = "[prefetch]\nprevious=9223372036854775807\nnext=6\n";
+    std::fs::write(&path, legacy)?;
+    let mut ui = Dialog::open(&Config::load_or_create(&path)?);
+    ui.click(tr!("settings-advanced"));
+    assert!(!ui.editor.dirty());
+    assert_eq!(std::fs::read_to_string(&path)?, legacy);
+    ui.click(tr!("settings-reset-this-page"));
+    std::fs::write(&path, legacy.replace("next=6", "next=7"))?;
+    assert!(ui.editor.save().is_err());
+    std::fs::write(&path, legacy)?;
+    ui.editor.save()?;
+    assert_eq!(Config::load_or_create(&path)?, Config::default());
     Ok(())
+}
+
+#[test]
+fn excessive_prefetch_is_editable_without_dirtying_the_file() {
+    let mut config = Config::default();
+    config.prefetch.previous = usize::MAX;
+    config.prefetch.next = usize::MAX;
+    let mut ui = Dialog::open(&config);
+    ui.click(tr!("settings-advanced"));
+    assert!(!ui.editor.dirty());
+    ui.click("2");
+    ui.press(Key::ArrowUp);
+    assert_eq!(ui.editor.draft, config);
+    ui.press(Key::ArrowDown);
+    let counts = &ui.editor.draft.prefetch;
+    assert_eq!((counts.previous, counts.next), (2, 1));
+    ui.press(Key::ArrowUp);
+    ui.press(Key::ArrowUp);
+    assert_eq!(ui.editor.draft.prefetch.next, 2);
+    ui.click(tr!("settings-reset-this-page"));
+    assert_eq!(ui.editor.draft.prefetch, Config::default().prefetch);
+    assert_eq!(ui.editor.original, config);
 }

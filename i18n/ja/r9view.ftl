@@ -168,6 +168,7 @@ settings-fade = フェード
 settings-slide-and-fade = スライドとフェード
 settings-duration = 切り替え時間
 settings-prefetch = 先読み
+settings-prefetch-limit = 前後合わせて最大 { $limit } 枚まで先読みします。
 settings-previous-images = 前の画像の枚数
 settings-next-images = 次の画像の枚数
 settings-memory-limits = メモリ上限
