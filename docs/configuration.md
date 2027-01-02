@@ -101,7 +101,7 @@ Both [filter settings](rendering.md#raster-filters-and-compositing) accept `"nea
 | --- | --- | --- |
 | `prefetch.previous` | `1` | 0–4 preceding candidates. Zero disables this direction. |
 | `prefetch.next` | `2` | 0–4 following candidates. Zero disables this direction. |
-| `memory.image_cache_mib` | `512` | Shared neighbor and history budget. Zero disables both. |
+| `memory.image_cache_mib` | `512` | Shared neighbor and history budget including retained animation streams. Under pressure the viewer releases codecs before discarding neighbor pixels. Zero disables both. |
 | `memory.animation_cache_mib` | `512` | Decoded loop budget. Zero forces streaming. |
 | `memory.max_frame_mib` | `512` | Maximum RGBA8 canvas size, at least 1 MiB. |
 | `memory.jxl_decoder_mib` | `1024` | JPEG XL decoder allocation tracker limit, at least 1 MiB. |

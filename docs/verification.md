@@ -67,7 +67,7 @@ target/debug/r9view "$work/images"
 
 | Scenario | Steps | Expected observation |
 | --- | --- | --- |
-| [Bounded prefetch](media.md#prefetch-and-history) | Open a folder of small images with both counts set to 100 in the file. Check the log and inspect `ps -T -p PID -o comm` during navigation. Repeat with both counts zero after restarting. | Up to four unique neighbors per plan. At most two `image-prefetch` threads, normally one, and none when disabled. Completed GIFs do not accumulate descriptors in `/proc/PID/fd`. |
+| [Bounded prefetch](media.md#prefetch-and-history) | Navigate through animated neighbors with both counts at 100, then zero. Inspect image-decode threads and file descriptors. | At most five normal workers plus one draining-overlap slot. Zero neighbors permits two plus one. Eviction releases retained files. |
 | [Promotion and exit](media.md#decode-cancellation) | Select a large image during its speculative decode, immediately advance to a small one and then repeat while quitting. | The unchanged large image starts decoding only once. The latest selection wins. All read workers share one 500 ms exit grace period. |
 | [Rapid transitions](rendering.md#edits-and-transitions) | With a 250 ms transition, step through contrasting images at 100 ms intervals. Pause, then step once. Repeat with both fade modes and with a held arrow key. | The first move animates. Rapid steps show individual images without accumulating blends. After the pause, the next single step animates again. |
 | [Rapid navigation](viewer.md#opening-and-replacing-images) | Disable the image cache. Place two large JPEGs between two small images. Starting on the first file, press Right three times during decoding. Then press Left and immediately Right. | The last file appears. For navigation lasting more than 100 ms, the bar shows the latest requested position and filename while the title stays with the displayed file. Fast loads skip the loading label. Superseded decodes that reached a checkpoint log `cancelled` without a failure toast. Reversing to the last file keeps its view. |
@@ -83,3 +83,24 @@ target/debug/r9view "$work/images"
 | [Window restoration](configuration.md#window-state) | Resize a normal window, maximize, close, relaunch and unmaximize. | With restoration enabled, the viewer starts maximized and restores the prior normal size within the monitor bounds. |
 
 Repeat chooser, clipboard, drop, outgoing drag and context menu checks with `--wayland` and `--x11` on supported desktops. Confirm that chooser cancellation leaves the image unchanged and a directory drop opens its first readable candidate. Check [backend differences](desktop.md#backend-differences) when interpreting placement and clipboard ownership. Offscreen pixel comparisons do not exercise the desktop portal, compositor or receiving application.
+
+## Shared pool measurements
+
+Linux release build, base 89c1399 and shared pool 71fbb7d. Use six distinct frames at 25 fps, two warmups and seven timed runs per input. Submit, await notification, extract the snapshot and time restore through the Loaded channel. Advance the clock to frame two and time request_next through Next. Times below are medians in milliseconds, base → retained. These exclude presentation and GPU work. RSS is the first parked process delta in MiB in a fresh run. It includes allocator and codec threads. Estimates include both frames and the revised scratch charge.
+
+| Format | Size | Loaded | Third | RSS / estimate MiB |
+|---|---|---:|---:|---:|
+| GIF | 640×360 | .216 → .069 | 3.58 → 1.24 | 4.8 / 8.5 |
+| APNG | 640×360 | .209 → .129 | 7.51 → 2.32 | 5.8 / 9.4 |
+| WebP | 640×360 | .239 → .133 | 6.15 → 2.07 | 6.0 / 10.3 |
+| AVIF | 640×360 | .231 → .156 | 4.07 → .42 | 6.8 / 16.3 |
+| JPEG XL | 640×360 | .090 → .027 | 29.99 → 10.55 | 16.4 / 21.7 |
+| GIF | 1920×1080 | .281 → .265 | 39.72 → 9.53 | 27.5 / 44.0 |
+| APNG | 1920×1080 | .299 → .206 | 53.14 → 14.38 | 32.0 / 52.8 |
+| WebP | 1920×1080 | .327 → .207 | 50.46 → 15.10 | 36.9 / 59.6 |
+| AVIF | 1920×1080 | .281 → .269 | 29.06 → 4.20 | 32.7 / 114.9 |
+| JPEG XL | 1920×1080 | .185 → .157 | 140.98 → 47.60 | 75.0 / 162.7 |
+
+In separate instrumented runs (three per 640×360 format), count open_input, stream construction including restart, and iterator yields through frame three. Counts per selection fell from 2/2/5 to 1/1/3. Previously a speculative worker and a new display thread participated. One retained worker handled both stages. See retained_streams_advance_on_their_original_worker for the thread and pixel checks. All ten parked samples recorded zero process CPU ticks over 500 ms. The JPEG XL case added 25 threads including native threads. Small JPEG XL and WebP samples informed the extra scratch allowance. RSS deltas vary with allocator reuse.
+
+In a separate release harness, prefill N animation leases, release one per step while available and replace the current GIF handle 500 times per N, retrying on worker wake. Sample image-decode entries in /proc/self/task after each selection. Peaks for N = 0 through 4 were 3, 3, 4, 5 and 6. Pool stop through final join took 45–223 microseconds across these five local runs. These are scheduling measurements without a window or blocked filesystem.

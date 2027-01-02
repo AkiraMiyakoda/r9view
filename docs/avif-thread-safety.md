@@ -23,7 +23,7 @@ The distribution uses release static archives, system lookup of dav1d in a priva
 
 ## Ownership and lifetime model
 
-[Media::stream](../src/media/animation.rs) consumes up to two frames. The [pool](../src/media/decoder/pool.rs) publishes a [Snapshot](../src/media/decoder.rs) containing shared pixels and replay information. The iterator, file-backed cursor and codec die on the speculative worker. Restoring an incomplete loop opens a verified input and reconstructs the stream when advancing past frame two. The proposed optimization would retain a live file and codec per cached animation and change the resource accounting.
+[Media::stream](../src/media/animation.rs) consumes up to two frames. The [pool](../src/media/decoder/pool.rs) publishes a [Snapshot](../src/media/decoder.rs) containing shared pixels and replay information. The original implementation destroyed the codec after prefetch. The shared pool now parks the iterator and file on the same worker. Selection wakes that owner for display and eventual destruction. Cross-thread migration remains **Inconclusive** and is unnecessary for this design.
 
 `Stream` erases the concrete iterator without a Send bound. Even after a successful wrapper audit, the erased stream would require an AVIF-specific transfer representation or an independently justified bound on every captured type. This review covers the private AVIF owner only.
 
@@ -94,7 +94,7 @@ The original names were `Decoder(NonNull<avifDecoder>, Box<RangeReader>)` and `r
 
 Transfer only at a quiescent API boundary after all callbacks return. A channel, joined thread or equivalent synchronization must publish all writes and transfer the only destruction right. After receipt the new owner can attempt continuation or drop. The examined paths have no saved creator-thread handle. Dropping during a native call would race its context and callback. During an error, first return through C, keep the input installed, and destroy exactly once. Do not continue decoding a failed context without a documented reset.
 
-The [pool](../src/media/decoder/pool.rs) currently stops the per-job token when the receiver drops. A retained file reader would therefore inherit a stopped token, and a reused worker can still reference the previous flag. A future handoff needs an explicit change of cancellation authority at result acceptance, with display retirement and cache eviction able to interrupt later reads independently of the speculative pool. Test that protocol separately with the existing shared shutdown deadline.
+Each job has a fresh stop token. Promotion preserves that token for the open reader. Eviction wakes an unclaimed owner and display retirement stops an accepted job. Pool shutdown wakes both under the shared read deadline.
 
 ## Experimental verification
 
