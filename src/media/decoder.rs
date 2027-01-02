@@ -797,6 +797,12 @@ mod tests {
             }
 
             failure(rx, GIF, true)?;
+
+            // The event sink drops before the request receiver. Completion drops last.
+            assert!(matches!(
+                decoder.completion.recv_timeout(TIMEOUT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
             assert!(decoder.request_next().is_err());
             let Cached::Raster { first: saved, .. } = decoder.take_snapshot().unwrap().image else {
                 panic!()
