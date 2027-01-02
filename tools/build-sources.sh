@@ -8,13 +8,17 @@ root="$work/r9view"
 mkdir -p "$root/.cargo" "$root/sources"
 git archive HEAD | tar -x -C "$root"
 git rev-parse HEAD > "$root/REVISION"
-rustc -Vv > "$root/TOOLCHAIN"
+diff -qr target/inputs-amd64/codecs target/inputs-arm64/codecs
+for arch in amd64 arm64; do
+    record="target/inputs-$arch/TOOLCHAIN"
+    test -s "$record"
+    cp "$record" "$root/TOOLCHAIN-$arch"
+done
+cp target/inputs-amd64/codecs/{dav1d,libavif,libheif}.tar.gz "$root/sources/"
 if command -v rustup >/dev/null; then
     RUSTUP_TOOLCHAIN=$(rustup show active-toolchain | cut -d" " -f1)
     export RUSTUP_TOOLCHAIN
 fi
-dpkg-query -W libjpeg-turbo8-dev libde265-dev >> "$root/TOOLCHAIN"
-cp target/avif/src/{dav1d,libavif}.tar.gz target/heif/src/libheif.tar.gz "$root/sources/"
 (
     cd "$root"
     cargo vendor --locked --versioned-dirs vendor > "$work/config.toml"
