@@ -140,6 +140,8 @@ struct App {
     folder: Option<Folder>,
     scan: Option<std::thread::JoinHandle<()>>,
     choosing: bool,
+    external_path: Option<PathBuf>,
+    activation: Option<String>,
     view: Option<View>,
     // Native popups in the view must be dropped before their display.
     backend: Box<dyn Backend>,
@@ -486,6 +488,13 @@ impl ApplicationHandler<Message> for App {
         }
 
         let (id, event) = match message {
+            Message::Desktop(DesktopEvent::Activate(path, token)) => {
+                self.activation = Some(token);
+                if path.is_some() {
+                    self.external_path = path;
+                }
+                return;
+            }
             Message::Desktop(DesktopEvent::Fonts(fonts)) => {
                 fonts.install();
                 if let Some(settings) = &self.settings {
@@ -801,6 +810,18 @@ impl ApplicationHandler<Message> for App {
             self.command(events, command);
         }
 
+        if let Some(view) = &self.view {
+            if let Some(token) = self.activation.take() {
+                self.backend.activate(&view.parent_window(), token);
+            }
+
+            if !self.busy()
+                && let Some(path) = self.external_path.take()
+            {
+                self.dropped(path);
+            }
+        }
+
         let retiring = self.retired.reap();
         if self.retired.can_navigate()
             && let Some((path, load)) = self.navigation_target.take()
@@ -851,17 +872,28 @@ impl ApplicationHandler<Message> for App {
 }
 
 pub(crate) fn run(cli: Cli) -> Result<()> {
-    let initial = cli.path.map(Folder::resolve).transpose()?;
     let (events, backend) = platform::connect::<Message>(cli.platform)?;
     let proxy = events.create_proxy();
+    let tx = proxy.clone();
+    let mut desktop = Desktop::new(move |event| tx.send_event(Message::Desktop(event)).is_ok())
+        .map_err(|e| eprintln!("Desktop: {e}"))
+        .ok();
+    if !cli.new_window
+        && r9view::config::get().window.single_instance
+        && let Some(desktop) = &mut desktop
+        && desktop.forward_or_register(cli.path.as_deref())
+    {
+        return Ok(());
+    }
+
+    if let Some(desktop) = &desktop {
+        desktop.watch_settings();
+    }
+    let initial = cli.path.map(Folder::resolve).transpose()?;
     let (current, folder) = match initial {
         Some((path, folder)) => (Some(Source::start(path, 0, &proxy, None)?), folder),
         None => (None, None),
     };
-    let tx = proxy.clone();
-    let desktop = Desktop::new(move |event| tx.send_event(Message::Desktop(event)).is_ok())
-        .map_err(|e| eprintln!("Desktop: {e}"))
-        .ok();
     let mut app = App {
         theme: None,
         desktop,
@@ -878,6 +910,8 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
         folder,
         scan: None,
         choosing: false,
+        external_path: None,
+        activation: None,
         settings: None,
         defaults: None,
         view: None,

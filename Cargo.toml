@@ -45,6 +45,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 wayland-client = { version = "0.31", features = ["dlopen", "system"] }
 winit = { version = "0.30", default-features = false, features = ["wayland", "wayland-csd-adwaita-crossfont", "wayland-dlopen", "x11"] }
 x11rb = { version = "0.13", features = ["shape"] }
+zbus = { version = "6.12", default-features = false, features = ["service", "tokio"] }
 
 [profile.release]
 strip = "symbols"

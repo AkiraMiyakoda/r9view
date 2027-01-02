@@ -294,17 +294,22 @@ struct Popup {
 }
 
 impl Guest {
+    pub(super) fn parent_window(connection: &wayland_client::Connection, window: &Window) -> Result<ShellWindow> {
+        let raw = window.xdg_toplevel().ok_or("missing Wayland toplevel")?;
+        // SAFETY: winit owns this live xdg_toplevel on this display. The
+        // borrowed parent is used synchronously before the window can close.
+        let id = unsafe { ObjectId::from_ptr(XdgToplevel::interface(), raw.as_ptr().cast()) }?;
+        let top = XdgToplevel::from_id(connection, id)?;
+        let parent = ShellWindow::from_xdg_toplevel(&top).ok_or("missing parent xdg_surface")?;
+        Ok(parent)
+    }
+
     pub(super) fn open_popup(&mut self, window: &Window, pos: (f64, f64)) -> Result<(Box<dyn NativeMenu>, f64)> {
         self.queue.dispatch_pending(&mut self.state)?;
         let globals = &mut self.state.menus;
         let (seat_id, serial) = globals.press.take().ok_or("missing menu press")?;
         let seat = self.state.seats.get(&seat_id).ok_or("missing menu seat")?.0.clone();
-        let raw = window.xdg_toplevel().ok_or("missing Wayland toplevel")?;
-        // SAFETY: winit owns this live xdg_toplevel on this display. The
-        // borrowed parent is used synchronously before the window can close.
-        let id = unsafe { ObjectId::from_ptr(XdgToplevel::interface(), raw.as_ptr().cast()) }?;
-        let top = XdgToplevel::from_id(&self.connection, id)?;
-        let parent = ShellWindow::from_xdg_toplevel(&top).ok_or("missing parent xdg_surface")?;
+        let parent = Self::parent_window(&self.connection, window)?;
         let scale = window.scale_factor();
         let ctx = Context {
             wm: globals.wm.clone().ok_or("missing xdg_wm_base")?,

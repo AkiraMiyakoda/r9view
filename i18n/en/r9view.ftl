@@ -141,6 +141,7 @@ settings-dark = Dark
 settings-font-family = Font family
 settings-font-size = Font size
 settings-custom-font-size = Custom font size
+settings-single-instance = Use a single instance
 settings-remember-window-settings = Remember window settings
 settings-window-size = Window size
 settings-monitor = Monitor

@@ -16,6 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use r9view::Result;
+use smithay_client_toolkit::reexports::protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use smithay_client_toolkit::shell::WaylandSurface;
 use wayland_client::Connection;
 use wayland_client::Dispatch;
 use wayland_client::EventQueue;
@@ -60,6 +62,19 @@ impl Wayland {
 }
 
 impl Backend for Wayland {
+    fn activate(&mut self, window: &Window, token: String) {
+        if !token.is_empty()
+            && let Some(guest) = &mut self.guest
+            && let Some(activation) = &guest.state.activation
+            && let Ok(parent) = Guest::parent_window(&guest.connection, window)
+        {
+            activation.activate(token, parent.wl_surface());
+            let _ = guest.connection.flush();
+        } else {
+            window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+        }
+    }
+
     fn copy(&mut self, pixels: Arc<image::RgbaImage>, orientation: r9view::render::Orientation) -> Result<()> {
         self.guest
             .as_mut()
@@ -151,6 +166,7 @@ impl Guest {
 
 #[derive(Default)]
 struct State {
+    activation: Option<XdgActivationV1>,
     menus: popup::Globals,
     manager: Option<WlDataDeviceManager>,
     seats: HashMap<u32, (WlSeat, Option<WlDataDevice>)>,
@@ -164,6 +180,8 @@ struct State {
     active: HashMap<u32, WlDataOffer>,
     transfer: Option<drag::Transfer>,
 }
+
+wayland_client::delegate_noop!(State: ignore XdgActivationV1);
 
 impl State {
     fn remove_pointer(&mut self, seat: u32) {
@@ -255,6 +273,7 @@ impl Dispatch<WlRegistry, ()> for State {
             } => {
                 state.menus.bind(registry, name, &interface, version, qh);
                 match interface.as_str() {
+                    "xdg_activation_v1" => state.activation = Some(registry.bind(name, 1, qh, ())),
                     "wl_data_device_manager" => state.manager = Some(registry.bind(name, version.min(3), qh, ())),
                     "wl_seat" => {
                         state

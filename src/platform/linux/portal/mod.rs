@@ -7,6 +7,7 @@
 mod appearance;
 mod chooser;
 mod fonts;
+mod instance;
 mod save;
 
 use std::io;
@@ -26,6 +27,7 @@ use super::DesktopEvent;
 
 pub(crate) struct Portal {
     runtime: Runtime,
+    instance: Option<zbus::Connection>,
     emit: Arc<dyn Fn(DesktopEvent) -> bool + Send + Sync>,
 }
 
@@ -37,6 +39,16 @@ impl Portal {
             .thread_name("desktop-portal")
             .enable_all()
             .build()?;
+        Ok(Self {
+            runtime,
+            emit,
+            instance: None,
+        })
+    }
+
+    pub(crate) fn watch_settings(&self) {
+        let runtime = &self.runtime;
+        let emit = &self.emit;
         let general = &r9view::config::get().general;
         if general.theme.is_none() {
             let emit = emit.clone();
@@ -55,7 +67,6 @@ impl Portal {
                 }
             });
         }
-        Ok(Self { runtime, emit })
     }
 
     pub(crate) fn show_in_folder(&self, window: Arc<Window>, path: &Path) {

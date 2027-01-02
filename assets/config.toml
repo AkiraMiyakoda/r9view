@@ -5,6 +5,7 @@ theme = "auto"  # auto / light / dark
 # font_size = 11.0  # pt
 
 [window]
+single_instance = false
 remember_size = true
 remember_monitor = true
 remember_maximized = true
