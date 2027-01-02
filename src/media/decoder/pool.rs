@@ -122,13 +122,11 @@ pub(super) struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        {
-            let mut state = self.gate.state.lock().unwrap();
-            if matches!(state.phase, Phase::Retained) {
-                self.gate.cancel.stop();
-                state.phase = Phase::Releasing;
-                self.gate.changed.notify_one();
-            }
+        let mut state = self.gate.state.lock().unwrap();
+        if matches!(state.phase, Phase::Retained) {
+            self.gate.cancel.stop();
+            state.phase = Phase::Releasing;
+            self.gate.changed.notify_one();
         }
     }
 }
@@ -240,7 +238,7 @@ impl DecoderPool {
 
         let used = self.workers.len() + self.closing.len();
         if used >= self.normal {
-            let cancelling = self.workers.iter().any(|w| w.cancel.stopped());
+            let cancelling = self.cancelling();
             if used > self.normal || !cancelling || !display {
                 return Ok(None);
             }
@@ -315,6 +313,7 @@ impl DecoderPool {
         &mut self, path: PathBuf, cancel: Cancel, decode: Task, notify: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<Option<PrefetchJob>> {
         let mut draining = 0;
+        let mut parked = 0;
         for worker in &self.workers {
             if !worker.idle() && worker.cancel.stopped() {
                 draining += 1;
@@ -322,13 +321,18 @@ impl DecoderPool {
 
             if !worker.idle()
                 && let Some(gate) = &worker.gate
-                && matches!(gate.state.lock().unwrap().phase, Phase::Reading | Phase::Releasing)
             {
-                return Ok(None);
+                match gate.state.lock().unwrap().phase {
+                    Phase::Reading | Phase::Releasing => return Ok(None),
+                    Phase::Retained => parked += 1,
+                    _ => {}
+                }
             }
         }
 
-        if draining >= 2 {
+        // Reserve one normal slot for display, even for library callers
+        // that have no directory plan limiting their speculative submissions.
+        if draining >= 2 || parked >= self.normal - 1 {
             return Ok(None);
         }
 
@@ -415,6 +419,18 @@ impl DecoderPool {
             gate,
             owned: true,
         }))
+    }
+
+    pub fn cancelling(&self) -> bool {
+        self.workers
+            .iter()
+            .any(|worker| !worker.idle() && worker.cancel.stopped())
+    }
+
+    pub fn can_display(&self) -> bool {
+        self.has_idle()
+            || !self.full()
+            || (self.workers.len() + self.closing.len() == self.normal && self.cancelling())
     }
 
     pub fn full(&self) -> bool {
@@ -530,6 +546,175 @@ mod tests {
     use crate::decoder::RetiredDecoders;
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn retained_streams_advance_on_their_original_worker() -> crate::Result<()> {
+        use crate::media::animation::trace;
+        for ext in ["gif", "apng", "webp", "avifs", "jxl"] {
+            let path = PathBuf::from(format!("tests/fixtures/decode/cycle.{ext}"));
+            let (crate::formats::Prepared::Raster(mut reference), _) =
+                super::super::read(&path, "reference", &Cancel::default())?
+            else {
+                panic!()
+            };
+            let (mut clock, mut stream) = reference.animation.take().unwrap();
+            let now = Instant::now();
+            clock.start(now);
+            let second = clock.advance(clock.deadline().unwrap()).unwrap();
+            clock.supply(stream.read_next()?.unwrap());
+            let third = clock.advance(clock.deadline().unwrap()).unwrap();
+            let mut pool = DecoderPool::new(1, || {});
+            let (events, log) = mpsc::channel();
+            let (done, ready) = mpsc::channel();
+            let cancel = Cancel::default();
+            let stop = cancel.clone();
+            let source = path.clone();
+            let job = pool
+                .dispatch(
+                    path.clone(),
+                    cancel,
+                    Box::new(move |local| {
+                        trace::SINK.set(Some(events));
+                        Snapshot::speculate(&source, &stop, local)
+                    }),
+                    move || done.send(thread::current().id()).unwrap(),
+                )?
+                .unwrap();
+            let owner = ready.recv_timeout(TIMEOUT)?;
+            let saved = job.snapshot().unwrap();
+            assert!(saved.live_bytes() > 0);
+            for event in ["open", "stream", "frame", "frame"] {
+                assert_eq!(log.recv_timeout(TIMEOUT)?, (event, owner));
+            }
+
+            let (tx, rx) = mpsc::channel();
+            let mut display = pool.display(path, Some(saved), move |e| tx.send(e).is_ok())?;
+            let Decoded::Loaded {
+                first,
+                playback: Some(mut playback),
+                ..
+            } = rx.recv_timeout(TIMEOUT)?
+            else {
+                panic!("{ext}")
+            };
+            assert_eq!(first, reference.first);
+            playback.start(now);
+            assert_eq!(playback.advance(playback.deadline().unwrap()).unwrap(), second);
+            assert!(log.try_recv().is_err());
+            display.request_next()?;
+            let Decoded::Next(Some(frame)) = rx.recv_timeout(TIMEOUT)? else {
+                panic!("{ext}")
+            };
+            playback.supply(frame);
+            assert_eq!(playback.advance(playback.deadline().unwrap()).unwrap(), third);
+            assert_eq!(playback.deadline(), clock.deadline());
+            assert_eq!(log.recv_timeout(TIMEOUT)?, ("frame", owner));
+            assert_eq!(pool.workers.len(), 1);
+            display.shutdown();
+            assert_eq!(log.recv_timeout(TIMEOUT)?, ("drop", owner));
+            assert!(log.try_recv().is_err());
+            for handle in pool.into_workers() {
+                handle.join().unwrap();
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn retained_worker_rechecks_replacement_and_removal() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("candidate.gif");
+        let mut pool = DecoderPool::new(1, || {});
+        for replace in [true, false] {
+            std::fs::copy("tests/fixtures/decode/cycle.gif", &path)?;
+            let job = completed(&mut pool, path.to_str().unwrap())?;
+            let replacement = dir.path().join("new.png");
+            if replace {
+                std::fs::copy("tests/fixtures/checker.png", &replacement)?;
+                std::fs::rename(&replacement, &path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+
+            // Completion is queued, but the event loop has not consumed it.
+            let (tx, rx) = mpsc::channel();
+            let mut display = pool.promote(job, move |e| tx.send(e).is_ok())?;
+            match rx.recv_timeout(TIMEOUT)? {
+                Decoded::Loaded {
+                    playback: None, first, ..
+                } if replace => assert_eq!(*first, image::open("tests/fixtures/checker.png")?.to_rgba8()),
+                Decoded::Failed(_) if !replace => {}
+                _ => panic!("stale animation"),
+            }
+
+            display.shutdown();
+            assert!(rx.try_recv().is_err());
+        }
+
+        for handle in pool.into_workers() {
+            handle.join().unwrap();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn normal_and_spare_limits_include_draining_workers() -> crate::Result<()> {
+        for count in 0..=PREFETCH_LIMIT {
+            let mut pool = DecoderPool::new(count, || {});
+            let normal = (count + 1).max(2);
+            let mut holds = Vec::new();
+            let (tx, rx) = mpsc::channel();
+            for i in 0..=normal {
+                if i == normal {
+                    assert!(pool.slot(true)?.is_none());
+                    pool.workers[0].cancel.stop();
+                    assert!(pool.slot(false)?.is_none());
+                }
+
+                let (release, wait) = mpsc::channel();
+                holds.push(release);
+                let ready = tx.clone();
+                pool.slot(true)?.unwrap().start(
+                    Handoff::new(Cancel::default(), Phase::Displaying),
+                    Box::new(move || {
+                        ready.send(()).unwrap();
+                        wait.recv_timeout(TIMEOUT).unwrap();
+                        None
+                    }),
+                    Arc::new(|| {}),
+                )?;
+                rx.recv_timeout(TIMEOUT)?;
+            }
+
+            assert_eq!(pool.workers.len(), normal + 1);
+            for _ in 0..100 {
+                assert!(
+                    pool.display("busy".into(), None, |_| panic!())
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                );
+            }
+
+            holds.remove(0).send(())?;
+            let deadline = Instant::now() + TIMEOUT;
+            while pool.workers.len() > normal || pool.reap() {
+                pool.reap();
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+
+            assert_eq!(pool.workers.len(), normal);
+            for release in holds {
+                release.send(())?;
+            }
+
+            for handle in pool.into_workers() {
+                handle.join().unwrap();
+            }
+        }
+
+        Ok(())
+    }
 
     fn failed_job(path: &std::path::Path) -> crate::Result<(PrefetchPool, PrefetchJob)> {
         std::fs::write(path, b"bad")?;

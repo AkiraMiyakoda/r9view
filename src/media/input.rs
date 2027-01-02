@@ -26,6 +26,9 @@ use crate::i18n::LOADER;
 // Set O_NONBLOCK at open time, before we can inspect the descriptor. A path
 // can become a FIFO even between a history stamp check and reopening it.
 pub(crate) fn open_input(path: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    super::animation::trace::record("open");
+
     File::options()
         .read(true)
         .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)

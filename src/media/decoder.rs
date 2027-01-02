@@ -218,18 +218,24 @@ impl Snapshot {
         let canvases: usize = match self.info.format {
             Format::Gif => 3,
             Format::Png => 4,
-            Format::WebP => 3,
+            Format::WebP => 5,
             Format::Avif => 12,
-            Format::Jxl => 16,
+            Format::Jxl => 18,
             _ => 4,
+        };
+        let input = match &self.image {
+            Cached::Raster {
+                replay: Some(replay), ..
+            } if replay.shares_encoded_input() => 0,
+            _ => usize::try_from(self.stamp.len).unwrap_or(usize::MAX),
         };
         media
             .first
             .as_raw()
             .len()
             .saturating_mul(canvases)
-            .saturating_add(usize::try_from(self.stamp.len).unwrap_or(usize::MAX))
-            .saturating_add(128 * 1024)
+            .saturating_add(input)
+            .saturating_add(4 * 1024 * 1024)
     }
 
     pub fn live_bytes(&self) -> usize {

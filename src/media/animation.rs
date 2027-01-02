@@ -190,6 +190,16 @@ impl Media {
     }
 
     pub(crate) fn stream(input: Input, plays: u32, mut frames: Stream, open: Open) -> Result<Self> {
+        #[cfg(test)]
+        if trace::SINK.with_borrow(Option::is_some) {
+            trace::record("stream");
+            let guard = trace::Guard;
+            frames = Box::new(frames.inspect(move |_| {
+                let _ = &guard;
+                trace::record("frame");
+            }));
+        }
+
         // Counted codec iterators expose an exact length. Never drain an
         // unknown-length stream to find out how much memory a loop needs.
         let (lower, upper) = frames.size_hint();
@@ -296,6 +306,10 @@ impl Replay {
                 plays: self.plays,
             },
         ))
+    }
+
+    pub(super) fn shares_encoded_input(&self) -> bool {
+        matches!(self.source, Restart::Decode(Some(_), ..))
     }
 
     pub(super) fn bytes(&self, first: &RgbaImage) -> usize {
@@ -849,5 +863,31 @@ mod tests {
         assert!(sample(None, 4).animation.is_none());
         assert!(sample(Some(Repeat::Infinite), 1).animation.is_none());
         assert!(Media::gif(Arc::from(&b"GIF89a"[..])).is_err());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod trace {
+    use std::cell::RefCell;
+    use std::thread;
+    type Sink = std::sync::mpsc::Sender<(&'static str, thread::ThreadId)>;
+    thread_local! {
+        pub static SINK:RefCell<Option<Sink>>=const{RefCell::new(None)};
+    }
+
+    pub fn record(event: &'static str) {
+        SINK.with_borrow(|sink| {
+            if let Some(tx) = sink {
+                let _ = tx.send((event, thread::current().id()));
+            }
+        });
+    }
+
+    pub struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            record("drop");
+            SINK.set(None);
+        }
     }
 }

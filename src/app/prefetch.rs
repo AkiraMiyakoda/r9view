@@ -215,25 +215,27 @@ impl Prefetch {
             return self.pool.promote(job, emit);
         }
 
-        let saved = self
-            .cached
-            .iter()
-            .position(|(p, _)| p == path)
-            .map(|i| self.cached.swap_remove(i).1)
-            .or_else(|| {
-                let i = self.history.iter().position(|(p, _)| p == path)?;
-                Some(self.history.remove(i)?.1)
-            });
-        // When a display needs the last slot, release the lowest priority
-        // codec first. Its replay snapshot remains usable.
-        if saved.as_ref().is_none_or(|s| s.live_bytes() == 0) && !self.pool.has_idle() {
-            if let Some((_, cold)) = self.cached.iter_mut().rev().find(|(_, s)| s.live_bytes() > 0)
-                && self.pool.full()
-            {
-                cold.release();
+        let selected = self.cached.iter().position(|(p, _)| p == path);
+        let live = selected.is_some_and(|i| self.cached[i].1.live_bytes() > 0);
+        if !live && self.pool.full() && !self.pool.has_idle() {
+            // Keep the target snapshot until a slot actually becomes available.
+            if !self.pool.cancelling() {
+                if let Some((_, cold)) = self.cached.iter_mut().rev().find(|(_, s)| s.live_bytes() > 0) {
+                    cold.release();
+                } else {
+                    self.active.take();
+                }
+            }
+
+            if !self.pool.can_display() {
+                return Err(std::io::ErrorKind::WouldBlock.into());
             }
         }
 
+        let saved = selected.map(|i| self.cached.remove(i).1).or_else(|| {
+            let i = self.history.iter().position(|(p, _)| p == path)?;
+            Some(self.history.remove(i)?.1)
+        });
         self.pool.display(path.to_owned(), saved, emit)
     }
 }
@@ -332,6 +334,39 @@ mod tests {
         assert!(!cache.start(id + 1, || panic!("already decoding")));
         rx.recv_timeout(TIMEOUT)?;
         cache.ready(id);
+        Ok(())
+    }
+
+    #[test]
+    fn evict_live_stream_before_shared_pixels() -> r9view::Result<()> {
+        let mut cache = Prefetch::default();
+        for (i, ext) in ["gif", "apng"].iter().enumerate() {
+            cache.targets.push(format!("tests/fixtures/decode/cycle.{ext}").into());
+            cache.pending.push_back(i);
+            complete(&mut cache, i as u64)?;
+        }
+
+        let pixels = cache.cached.iter().map(|(_, s)| s.bytes()).sum::<usize>();
+        let near = cache.cached[0].1.live_bytes();
+        let far = cache.cached[1].1.live_bytes();
+        assert!(near > 0 && far > 0);
+        cache.trim(pixels + near + far);
+        assert_eq!(cache.cached[1].1.live_bytes(), far);
+        cache.trim(pixels + near);
+        assert_eq!(cache.cached[0].1.live_bytes(), near);
+        assert_eq!(cache.cached[1].1.live_bytes(), 0);
+        cache.trim(pixels);
+        assert!(cache.cached.iter().all(|(_, s)| s.live_bytes() == 0));
+        assert_eq!(cache.cached.len(), 2);
+        cache.trim(pixels - 1);
+        assert_eq!(cache.cached.len(), 1);
+        assert_eq!(cache.cached[0].0, cache.targets[0]);
+        cache.trim(0);
+        assert!(cache.cached.is_empty());
+        for worker in cache.into_workers() {
+            worker.join().unwrap();
+        }
+
         Ok(())
     }
 
