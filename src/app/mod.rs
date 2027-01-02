@@ -78,7 +78,7 @@ impl Load {
 // starts. A boundary leaves the pending decode and its retry policy intact.
 fn step_navigation(
     folder: &Folder, current: &Path, direction: Direction, pending: &mut Option<(Source, Load)>,
-    target: &mut Option<(PathBuf, Load)>, retired: &mut RetiredDecoders,
+    target: &mut Option<(PathBuf, Load)>, retired: &mut RetiredDecoders, prefetch: &mut Prefetch,
 ) -> bool {
     let origin = match pending {
         Some((source, Load::Navigate { .. })) => source.path.as_path(),
@@ -94,6 +94,7 @@ fn step_navigation(
     }
 
     *target = (path != current).then_some((path, load));
+    prefetch.retain_deferred(target.as_ref().map(|(path, _)| path.as_path()));
     true
 }
 
@@ -103,6 +104,7 @@ enum Message {
     Dropped(std::result::Result<(PathBuf, Option<Folder>), String>),
     Scanned(u64, std::io::Result<Folder>),
     Prefetched(u64),
+    DecoderIdle,
 }
 
 struct Source {
@@ -112,10 +114,10 @@ struct Source {
 }
 
 impl Source {
-    fn start(path: PathBuf, id: u64, proxy: &EventLoopProxy<Message>) -> Result<Self> {
+    fn start(pool: &mut Prefetch, path: PathBuf, id: u64, proxy: &EventLoopProxy<Message>) -> Result<Self> {
         let tx = proxy.clone();
         let emit = move |event| tx.send_event(Message::Image(id, event)).is_ok();
-        let decoder = Decoder::spawn(path.clone(), emit)?;
+        let decoder = pool.display(&path, emit)?;
         Ok(Self { id, path, decoder })
     }
 }
@@ -274,6 +276,7 @@ impl App {
             .display(&path, move |event| tx.send_event(Message::Image(id, event)).is_ok())
         {
             Ok(decoder) => self.pending = Some((Source { id, path, decoder }, load)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => self.navigation_target = Some((path, load)),
             Err(e) => self.open_error(e.to_string()),
         }
     }
@@ -294,6 +297,7 @@ impl App {
                 &mut self.pending,
                 &mut self.navigation_target,
                 &mut self.retired,
+                &mut self.prefetch,
             ) && let Some(view) = &mut self.view
             {
                 view.navigation_started(repeat);
@@ -585,6 +589,7 @@ impl ApplicationHandler<Message> for App {
                 }
                 return;
             }
+            Message::DecoderIdle => return,
             Message::Prefetched(id) => {
                 self.prefetch.ready(id);
                 return;
@@ -726,7 +731,7 @@ impl ApplicationHandler<Message> for App {
                         eprintln!("Skipping image: {}: {message}", path.display());
                         let next_id = self.next_id;
                         self.next_id += 1;
-                        match Source::start(next, next_id, &self.proxy) {
+                        match Source::start(&mut self.prefetch, next, next_id, &self.proxy) {
                             Ok(source) => {
                                 self.replace_source(source);
                                 return;
@@ -852,12 +857,14 @@ impl ApplicationHandler<Message> for App {
         }
 
         let retiring = self.retired.reap();
-        if self.retired.can_navigate()
-            && let Some((path, load)) = self.navigation_target.take()
+        if let Some((path, load)) = self
+            .prefetch
+            .retry_target(&mut self.navigation_target, self.retired.can_navigate())
         {
             self.load(path, load);
         }
 
+        let retiring = self.prefetch.trim_idle() | retiring;
         if !retiring && !self.busy() {
             let id = self.next_id;
             let tx = self.proxy.clone();
@@ -873,7 +880,7 @@ impl ApplicationHandler<Message> for App {
         }
         let popup = self.view.as_ref().is_some_and(View::has_popup);
         let mut flow = self.view.as_ref().map_or(ControlFlow::Wait, View::control_flow);
-        let interval = if self.navigation_target.is_some() {
+        let interval = if self.navigation_target.is_some() && retiring {
             Some(Duration::from_millis(5))
         } else if popup {
             Some(Duration::from_millis(16))
@@ -914,13 +921,19 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
     if let Some(desktop) = &desktop {
         desktop.watch_settings();
     }
+    let wake = proxy.clone();
+    let mut prefetch = Prefetch::new(move || {
+        let _ = wake.send_event(Message::DecoderIdle);
+    });
     let initial = cli.path.map(Folder::resolve).transpose()?;
     let (current, folder, pending) = match initial {
         // Give the user a window to close while waiting for a pipe writer.
-        Some((path, None)) if path.metadata().is_ok_and(|m| m.file_type().is_fifo()) => {
-            (None, None, Some((Source::start(path, 0, &proxy)?, Load::StartupPipe)))
-        }
-        Some((path, folder)) => (Some(Source::start(path, 0, &proxy)?), folder, None),
+        Some((path, None)) if path.metadata().is_ok_and(|m| m.file_type().is_fifo()) => (
+            None,
+            None,
+            Some((Source::start(&mut prefetch, path, 0, &proxy)?, Load::StartupPipe)),
+        ),
+        Some((path, folder)) => (Some(Source::start(&mut prefetch, path, 0, &proxy)?), folder, None),
         None => (None, None, None),
     };
     let mut app = App {
@@ -930,7 +943,7 @@ pub(crate) fn run(cli: Cli) -> Result<()> {
         proxy,
         current,
         next_id: 1,
-        prefetch: Prefetch::default(),
+        prefetch,
         folder_scans: FolderScans::default(),
         queued_navigation: None,
         navigation_target: None,
@@ -1012,6 +1025,7 @@ mod tests {
         };
         let folder = Folder::read_with(dir.path(), &order)?;
         let mut retired = RetiredDecoders::default();
+        let mut prefetch = Prefetch::default();
         let mut target = None;
         let (path, load) = Load::navigate(&folder, &first, Direction::Next).unwrap();
         let decoder = Decoder::spawn(path.clone(), |_| true)?;
@@ -1025,7 +1039,15 @@ mod tests {
             (Direction::Previous, None),
             (Direction::Previous, None),
         ] {
-            step_navigation(&folder, &first, direction, &mut pending, &mut target, &mut retired);
+            step_navigation(
+                &folder,
+                &first,
+                direction,
+                &mut pending,
+                &mut target,
+                &mut retired,
+                &mut prefetch,
+            );
             assert!(pending.is_none());
             assert_eq!(target.as_ref().map(|(p, _)| p), expected);
         }
@@ -1040,6 +1062,7 @@ mod tests {
             &mut pending,
             &mut target,
             &mut retired,
+            &mut prefetch,
         );
         assert_eq!(pending.as_ref().unwrap().0.id, 6);
         assert!(target.is_none());

@@ -3,7 +3,7 @@
 // This software is released under the MIT License.
 // https://opensource.org/licenses/MIT
 
-//! Independent display streams and worker-free snapshots for speculative reads.
+//! Worker-local display streams with independent snapshots for history.
 mod pool;
 
 use std::io::Write;
@@ -18,6 +18,7 @@ use std::thread;
 use std::time::Instant;
 
 use image::RgbaImage;
+pub use pool::DecoderPool;
 pub use pool::PrefetchJob;
 pub use pool::PrefetchPool;
 
@@ -35,6 +36,7 @@ use crate::system::stamp;
 
 type Size = (u32, u32);
 enum Request {
+    Stop,
     Next,
     Replay,
     Svg(Size),
@@ -59,8 +61,10 @@ pub struct Decoder {
     cancel: Cancel,
     document: Arc<OnceLock<formats::Svg>>,
     snapshot: Arc<Mutex<Option<Snapshot>>>,
-    request: Option<SyncSender<Request>>,
+    request: Option<Arc<SyncSender<Request>>>,
     worker: Option<thread::JoinHandle<()>>,
+    completion: mpsc::Receiver<()>,
+    promotion: std::sync::Weak<pool::Handoff>,
 }
 
 /// Disconnect replaced decoders immediately, but only join finished threads
@@ -93,6 +97,10 @@ impl RetiredDecoders {
     }
 
     pub fn shutdown(&mut self) {
+        for decoder in &mut self.0 {
+            decoder.shutdown();
+        }
+
         self.0.clear();
     }
 }
@@ -102,6 +110,7 @@ pub struct Snapshot {
     stamp: Stamp,
     image: Cached,
     info: Info,
+    lease: Option<pool::Lease>,
 }
 
 enum Cached {
@@ -125,7 +134,12 @@ impl Cached {
 }
 
 impl Snapshot {
+    #[cfg(test)]
     fn prepare(path: &Path, cancel: &Cancel) -> pool::Outcome {
+        Self::speculate(path, cancel, &mut None)
+    }
+
+    fn speculate(path: &Path, cancel: &Cancel, local: &mut Option<Media>) -> pool::Outcome {
         if cancel.stopped() {
             return Err(pool::Failure::Cancelled);
         }
@@ -152,10 +166,18 @@ impl Snapshot {
                 document,
                 rendered: None,
             },
-            Prepared::Raster(media) => Cached::raster(&media),
+            Prepared::Raster(media) => {
+                let image = Cached::raster(&media);
+                if media.animation.is_some() {
+                    *local = Some(media);
+                }
+
+                image
+            }
         };
         Ok(Some(Self {
             stamp: before,
+            lease: None,
             image,
             info,
         }))
@@ -187,6 +209,41 @@ impl Snapshot {
             }
         };
         Some((prepared, self.info))
+    }
+
+    /// The first two frames belong to both Replay and the live stream.
+    /// Account for native scratch separately without counting those Arcs twice.
+    fn estimate(&self, media: &Media) -> usize {
+        use crate::formats::Format;
+        let canvases: usize = match self.info.format {
+            Format::Gif => 3,
+            Format::Png => 4,
+            Format::WebP => 5,
+            Format::Avif => 12,
+            Format::Jxl => 18,
+            _ => 4,
+        };
+        let input = match &self.image {
+            Cached::Raster {
+                replay: Some(replay), ..
+            } if replay.shares_encoded_input() => 0,
+            _ => usize::try_from(self.stamp.len).unwrap_or(usize::MAX),
+        };
+        media
+            .first
+            .as_raw()
+            .len()
+            .saturating_mul(canvases)
+            .saturating_add(input)
+            .saturating_add(4 * 1024 * 1024)
+    }
+
+    pub fn live_bytes(&self) -> usize {
+        self.lease.as_ref().map_or(0, |lease| lease.bytes)
+    }
+
+    pub fn release(&mut self) {
+        drop(self.lease.take());
     }
 
     pub fn bytes(&self) -> usize {
@@ -231,7 +288,18 @@ fn read(path: &Path, source: &str, cancel: &Cancel) -> crate::Result<(Prepared, 
 enum Initial {
     File,
     Snapshot(Snapshot),
-    Promoted(PrefetchJob),
+    Promoted(pool::Outcome),
+}
+
+/// Sendable endpoints only. Native media is created inside run and stays local.
+struct Display {
+    path: PathBuf,
+    emit: Box<dyn Fn(Decoded) -> bool + Send>,
+    requests: mpsc::Receiver<Request>,
+    shared: Arc<Mutex<Option<Snapshot>>>,
+    export: Arc<OnceLock<formats::Svg>>,
+    stop: Cancel,
+    _completion: mpsc::Sender<()>,
 }
 
 impl Decoder {
@@ -239,7 +307,7 @@ impl Decoder {
         Self::start(path, Initial::File, emit)
     }
 
-    /// Detach the displayed data before retiring the worker. A new worker
+    /// Detach the displayed data before retiring the worker. The next display
     /// will revalidate the file and use a fresh event ID on the next visit.
     pub fn take_snapshot(&self) -> Option<Snapshot> {
         self.snapshot.lock().ok()?.take()
@@ -248,187 +316,230 @@ impl Decoder {
     pub fn restore(
         path: PathBuf, saved: Snapshot, emit: impl Fn(Decoded) -> bool + Send + 'static,
     ) -> std::io::Result<Self> {
+        if saved.lease.is_some() {
+            return pool::resume(path, saved, emit);
+        }
+
         Self::start(path, Initial::Snapshot(saved), emit)
     }
 
     fn start(
         path: PathBuf, initial: Initial, emit: impl Fn(Decoded) -> bool + Send + 'static,
     ) -> std::io::Result<Self> {
+        let (mut decoder, display) = Self::endpoints(path, Cancel::default(), emit);
+        decoder.worker = Some(thread::Builder::new().name("image-decode".into()).spawn(move || {
+            display.run(initial);
+        })?);
+        Ok(decoder)
+    }
+
+    fn endpoints(path: PathBuf, cancel: Cancel, emit: impl Fn(Decoded) -> bool + Send + 'static) -> (Self, Display) {
         let (request, requests) = mpsc::sync_channel(1);
-        let snapshot = Arc::new(Mutex::new(None));
-        let shared = snapshot.clone();
-        let document = Arc::new(OnceLock::new());
-        let export = document.clone();
-        let cancel = Cancel::default();
-        let stop = cancel.clone();
-        let worker = thread::Builder::new().name("image-decode".into()).spawn(move || {
-            let emit = |event| !stop.stopped() && emit(event);
-            if stop.stopped() {
-                return;
-            }
+        let (done, completion) = mpsc::channel();
+        let decoder = Self {
+            cancel,
+            document: Arc::new(OnceLock::new()),
+            snapshot: Arc::new(Mutex::new(None)),
+            request: Some(Arc::new(request)),
+            worker: None,
+            completion,
+            promotion: Default::default(),
+        };
+        let display = Display {
+            path,
+            emit: Box::new(emit),
+            requests,
+            shared: decoder.snapshot.clone(),
+            export: decoder.document.clone(),
+            stop: decoder.cancel.clone(),
+            _completion: done,
+        };
+        (decoder, display)
+    }
+}
 
-            let saved = match initial {
-                Initial::File => None,
-                Initial::Snapshot(saved) => Some(saved),
-                Initial::Promoted(job) => match job.wait(&stop) {
-                    Ok(saved) => saved,
-                    Err(pool::Failure::Decode { stamp: failed, message }) => {
-                        if !stop.stopped() && stamp(&path) == Some(failed) {
-                            emit(Decoded::Failed(format!("{}: {message}", path.display())));
-                            return;
-                        }
+impl Display {
+    fn run(self, initial: Initial) {
+        self.present(initial, None);
+    }
 
-                        None
-                    }
-                    Err(pool::Failure::Cancelled) => return,
-                    Err(pool::Failure::Worker(e)) => {
-                        emit(Decoded::Failed(format!("{}: {e}", path.display())));
+    fn present(self, initial: Initial, mut live: Option<Media>) {
+        let Self {
+            path,
+            emit,
+            requests,
+            shared,
+            export,
+            stop,
+            _completion,
+        } = self;
+        let emit = |event| !stop.stopped() && emit(event);
+        if stop.stopped() {
+            return;
+        }
+
+        let saved = match initial {
+            Initial::File => None,
+            Initial::Snapshot(saved) => Some(saved),
+            Initial::Promoted(outcome) => match outcome {
+                Ok(saved) => saved,
+                Err(pool::Failure::Decode { stamp: failed, message }) => {
+                    if !stop.stopped() && stamp(&path) == Some(failed) {
+                        emit(Decoded::Failed(format!("{}: {message}", path.display())));
                         return;
                     }
-                },
-            };
-            if stop.stopped() {
-                return;
-            }
 
-            let mut rendered = None;
-            let before = stamp(&path);
-            let loaded = saved
-                .filter(|saved| Some(saved.stamp) == before)
-                .and_then(|saved| saved.restore(&path, &stop, &mut rendered))
-                .map(|data| {
-                    let _ = writeln!(std::io::stdout(), "[display] reuse snapshot {path:?}");
-                    Ok(data)
-                });
-            let (prepared, info) = match loaded.unwrap_or_else(|| read(&path, "display", &stop)) {
-                Ok(data) => data,
-                Err(e) => {
+                    None
+                }
+                Err(pool::Failure::Cancelled) => return,
+                Err(pool::Failure::Worker(e)) => {
                     emit(Decoded::Failed(format!("{}: {e}", path.display())));
                     return;
                 }
-            };
-            if stop.stopped() {
+            },
+        };
+        if stop.stopped() {
+            return;
+        }
+
+        let mut rendered = None;
+        let before = stamp(&path);
+        let loaded = saved
+            .filter(|saved| Some(saved.stamp) == before)
+            .and_then(|saved| match live.take() {
+                Some(media) => Some((Prepared::Raster(media), saved.info)),
+                None => saved.restore(&path, &stop, &mut rendered),
+            })
+            .map(|data| {
+                let _ = writeln!(std::io::stdout(), "[display] reuse snapshot {path:?}");
+                Ok(data)
+            });
+        // Release any stale codec before reopening the path.
+        drop(live);
+        let (prepared, info) = match loaded.unwrap_or_else(|| read(&path, "display", &stop)) {
+            Ok(data) => data,
+            Err(e) => {
+                emit(Decoded::Failed(format!("{}: {e}", path.display())));
                 return;
             }
+        };
+        if stop.stopped() {
+            return;
+        }
 
-            let (media, document) = match prepared {
-                Prepared::Raster(media) => (media, None),
-                Prepared::Svg(svg) => {
-                    if !emit(Decoded::SvgReady(svg.dimensions())) {
-                        return;
-                    }
-                    let Ok(Request::Svg(size)) = requests.recv() else {
-                        return;
-                    };
-                    if stop.stopped() {
-                        return;
-                    }
-
-                    let pixels = rendered.filter(|p| p.dimensions() == size).map_or_else(
-                        || timed(&stop, &path, "display", "render-svg", || svg.render(size)).map(Arc::new),
-                        Ok,
-                    );
-                    match pixels {
-                        Ok(first) => (Media { first, animation: None }, Some(svg)),
-                        Err(e) => {
-                            emit(Decoded::Failed(format!("{}: {e}", path.display())));
-                            return;
-                        }
-                    }
+        let (media, document) = match prepared {
+            Prepared::Raster(media) => (media, None),
+            Prepared::Svg(svg) => {
+                if !emit(Decoded::SvgReady(svg.dimensions())) {
+                    return;
                 }
-            };
-            if let Some(svg) = &document {
-                let _ = export.set(svg.clone());
-            }
-
-            if let Some(stamp) = before {
-                let saved = Snapshot {
-                    stamp,
-                    image: match &document {
-                        Some(svg) => Cached::Svg {
-                            document: svg.clone(),
-                            rendered: Some(media.first.clone()),
-                        },
-                        None => Cached::raster(&media),
-                    },
-                    info: info.clone(),
+                let Ok(Request::Svg(size)) = requests.recv() else {
+                    return;
                 };
-                if saved.bytes() <= crate::config::image_cache_limit() {
-                    *shared.lock().unwrap() = Some(saved);
+                if stop.stopped() {
+                    return;
                 }
-            }
-            let (playback, animation) = media.animation.unzip();
-            if !emit(Decoded::Loaded {
-                first: media.first,
-                svg_size: document.as_ref().map(|svg| svg.dimensions()),
-                info,
-                playback,
-            }) {
-                return;
-            }
 
-            if let Some(svg) = document {
-                while let Ok(Request::Svg(size)) = requests.recv()
-                    && !stop.stopped()
-                {
-                    let frame = svg.render(size).map(Arc::new).map_err(|e| e.to_string());
-                    if let Ok(pixels) = &frame
-                        && let Some(saved) = shared.lock().unwrap().as_mut()
-                        && let Cached::Svg { rendered, .. } = &mut saved.image
-                    {
-                        *rendered = Some(pixels.clone());
-                    }
-
-                    if !emit(Decoded::SvgFrame(frame)) {
-                        break;
+                let pixels = rendered.filter(|p| p.dimensions() == size).map_or_else(
+                    || timed(&stop, &path, "display", "render-svg", || svg.render(size)).map(Arc::new),
+                    Ok,
+                );
+                match pixels {
+                    Ok(first) => (Media { first, animation: None }, Some(svg)),
+                    Err(e) => {
+                        emit(Decoded::Failed(format!("{}: {e}", path.display())));
+                        return;
                     }
                 }
-                return;
             }
-            let Some(mut animation) = animation else {
-                return;
+        };
+        if let Some(svg) = &document {
+            let _ = export.set(svg.clone());
+        }
+
+        if let Some(stamp) = before {
+            let saved = Snapshot {
+                lease: None,
+                stamp,
+                image: match &document {
+                    Some(svg) => Cached::Svg {
+                        document: svg.clone(),
+                        rendered: Some(media.first.clone()),
+                    },
+                    None => Cached::raster(&media),
+                },
+                info: info.clone(),
             };
-            while let Ok(request) = requests.recv()
+            if saved.bytes() <= crate::config::image_cache_limit() {
+                *shared.lock().unwrap() = Some(saved);
+            }
+        }
+        let (playback, animation) = media.animation.unzip();
+        if !emit(Decoded::Loaded {
+            first: media.first,
+            svg_size: document.as_ref().map(|svg| svg.dimensions()),
+            info,
+            playback,
+        }) {
+            return;
+        }
+
+        if let Some(svg) = document {
+            while let Ok(Request::Svg(size)) = requests.recv()
                 && !stop.stopped()
             {
-                let cached = animation.is_cached();
-                let frame = match request {
-                    Request::Next => animation.read_next(),
-                    Request::Replay => animation.replay().map(Some),
-                    _ => break,
-                };
-                if !cached
-                    && animation.is_cached()
+                let frame = svg.render(size).map(Arc::new).map_err(|e| e.to_string());
+                if let Ok(pixels) = &frame
                     && let Some(saved) = shared.lock().unwrap().as_mut()
-                    && let Cached::Raster {
-                        replay: Some(replay), ..
-                    } = &mut saved.image
+                    && let Cached::Svg { rendered, .. } = &mut saved.image
                 {
-                    replay.complete(&animation);
+                    *rendered = Some(pixels.clone());
                 }
 
-                match frame {
-                    Ok(next) => {
-                        if !emit(Decoded::Next(next)) {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        emit(Decoded::PlaybackFailed(format!("{}: {e}", path.display())));
+                if !emit(Decoded::SvgFrame(frame)) {
+                    break;
+                }
+            }
+            return;
+        }
+        let Some(mut animation) = animation else {
+            return;
+        };
+        while let Ok(request) = requests.recv()
+            && !stop.stopped()
+        {
+            let cached = animation.is_cached();
+            let frame = match request {
+                Request::Next => animation.read_next(),
+                Request::Replay => animation.replay().map(Some),
+                _ => break,
+            };
+            if !cached
+                && animation.is_cached()
+                && let Some(saved) = shared.lock().unwrap().as_mut()
+                && let Cached::Raster {
+                    replay: Some(replay), ..
+                } = &mut saved.image
+            {
+                replay.complete(&animation);
+            }
+
+            match frame {
+                Ok(next) => {
+                    if !emit(Decoded::Next(next)) {
                         break;
                     }
                 }
+                Err(e) => {
+                    emit(Decoded::PlaybackFailed(format!("{}: {e}", path.display())));
+                    break;
+                }
             }
-        })?;
-        Ok(Self {
-            cancel,
-            document,
-            snapshot,
-            request: Some(request),
-            worker: Some(worker),
-        })
+        }
     }
+}
 
+impl Decoder {
     // Only the consumption of a ready frame grants another decode.
     pub fn request_next(&self) -> crate::Result<()> {
         self.send(Request::Next)
@@ -459,11 +570,16 @@ impl Decoder {
     /// Signal running work and wake a parked worker without joining it.
     fn cancel(&mut self) {
         self.cancel.stop();
+        if let Some(handoff) = self.promotion.upgrade() {
+            handoff.cancel();
+        }
+
         drop(self.request.take());
     }
 
     pub fn shutdown(&mut self) {
         self.cancel();
+        let _ = self.completion.recv();
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
@@ -474,7 +590,11 @@ impl Decoder {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        self.shutdown();
+        if self.worker.is_some() {
+            self.shutdown();
+        } else {
+            self.cancel();
+        }
     }
 }
 
@@ -620,13 +740,20 @@ mod tests {
     }
 
     #[test]
-    fn prefetched_animation_replays_and_finishes_without_occupying_the_pool() -> crate::Result<()> {
-        let mut pool = PrefetchPool::default();
+    fn detached_animation_replays_and_finishes_without_occupying_the_pool() -> crate::Result<()> {
+        let (idle, released) = mpsc::channel();
+        let mut pool = PrefetchPool::new(1, move || {
+            let _ = idle.send(());
+        });
         let (ready, done) = mpsc::channel();
         let path = PathBuf::from("tests/fixtures/decode/cycle.gif");
         let job = pool.submit(path.clone(), move || ready.send(()).unwrap())?.unwrap();
         done.recv_timeout(TIMEOUT)?;
-        let saved = job.snapshot().unwrap();
+        let mut saved = job.snapshot().unwrap();
+        // Exercise the worker-free fallback, including pause and manual replay.
+        assert!(saved.live_bytes() > 0);
+        saved.release();
+        released.recv_timeout(TIMEOUT)?;
         let frame_bytes = 48 * 32 * 4;
         assert_eq!(saved.bytes(), frame_bytes * 2);
         let (tx, rx) = mpsc::channel();
@@ -648,7 +775,12 @@ mod tests {
             .unwrap();
         done.recv_timeout(TIMEOUT)?;
         assert!(next.snapshot().is_some());
-        assert_eq!(pool.into_workers().count(), 1);
+        let handles = pool.into_workers().collect::<Vec<_>>();
+        assert_eq!(handles.len(), 1);
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
         clock.toggle_pause(now);
         for _ in 1..6 {
             let deadline = clock.deadline().unwrap();
